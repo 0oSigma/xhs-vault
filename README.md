@@ -1,8 +1,8 @@
 # xhs-boards
 
-小红书 **收藏夹/专辑 + 赞过** 一体化整理 CLI & AI Agent Skill —— 完全独立、零浏览器自动化，通过小红书网页端原生带签名 API 完成全量/增量盘点、分类、建/改/删专辑、跨专辑原子移动、高价值赞过转入专辑以及一键撤销回滚，**所有改动实时同步到小红书手机 App**。
+小红书 **收藏夹/专辑 + 赞过整理 + 全量离线归档下载** 一体化 CLI & AI Agent Skill —— 完全独立、零浏览器自动化，通过小红书网页端原生带签名 API 完成全量/增量盘点、建/改/删专辑、跨专辑原子移动、高价值赞过转入专辑、一键撤销回滚，以及把笔记**完整正文、标签、全部高清图片、实况图（Live Photo）、高清 MP4 视频与精选评论**按专辑目录下载到本地（Obsidian / Notion / 本地 AI 知识库开箱即用）。
 
-> A standalone CLI and Agent Skill for managing & organizing Xiaohongshu (小红书 / RedNote) collection albums (收藏夹/专辑) and liked notes (赞过) via native signed Web APIs.
+> A standalone CLI and Agent Skill for managing Xiaohongshu (小红书 / RedNote) collection albums, curating liked notes, and archiving full notes (Markdown + images + Live Photos + HD videos + optional comments) locally via native signed Web APIs.
 
 ---
 
@@ -15,8 +15,13 @@
   - `POST` / `PUT` / `DELETE /api/sns/web/v1/board` — 新建（默认私密、校验 12 字上限）、修改、删除专辑
   - `POST /api/sns/web/v1/note/move` — 未归类收藏直接入专辑；传 `source_board_id` 实现**跨专辑原子移动**，无需“取消收藏再重藏”
   - `GET /api/sns/web/v1/note/like/page` — 分页拉取「赞过」并交叉比对出**只赞未藏**的笔记
-  - `POST /api/sns/web/v1/feed` — `inspect` 按需读取抽象标题笔记的正文与 `#标签`
+  - `POST /api/sns/web/v1/feed` — `inspect` / `export` 读取完整正文、`#标签`、全部多图、实况图流与高清 MP4 视频流
+  - `GET /api/sns/web/v2/comment/page` — 可选归档高赞评论与作者置顶回复（`--with-comments`）
   - `POST /api/sns/web/v1/note/collect` · `uncollect` · `like` · `dislike` — 支持赞过转入专辑、取消收藏/点赞与回滚恢复
+- **全量离线归档下载（`export`，防删帖 & 喂给知识库）**：
+  - 按现有小红书专辑结构自动镜像到本地目录，生成总目录 `INDEX.md` + 专辑 `INDEX.md`
+  - 每篇笔记落盘 `note.md`（YAML Frontmatter + 完整正文 + 本地相对路径图片/视频引用，**直接拖进 Obsidian 即可离线图文/视频阅读**）、`metadata.json`、全部原图、实况图动态视频与高清 MP4 视频
+  - 自动维护 `.export_index.json`，支持断点续传与增量跳过（已下载的 `note_id` 自动跳过、零重复请求），主 CDN 失败自动切 `backup_urls`
 - **周常增量模式（`--incremental`）**：本地自动记录最近 30 条笔记水位线与各专辑条数，后续定期整理只需 2–4 次请求即可快速拉出本周新增未归类收藏或新增赞过。
 - **工程级安全护栏 & 一键回滚（`rollback`）**：
   - 同名专辑冲突保护（存在重名时强制使用 24 位 ID）
@@ -56,6 +61,7 @@ cp SKILL.md ~/.agents/skills/xhs-boards/SKILL.md
 - 「帮我全量盘点并整理小红书收藏夹」
 - 「增量检查一下我最近新收藏的笔记并归类」
 - 「帮我看看赞过的笔记里有哪些高价值干货值得转进专辑」
+- 「把我的『AI工具』专辑连正文、所有高清图片和视频全部下载备份到本地」
 - 「把刚才那批移动撤销回滚」
 
 ---
@@ -102,6 +108,32 @@ xhs-boards apply /tmp/plan.json --resume --delay 3.0 --verify --json
 xhs-boards rollback /tmp/plan.json.state.json --dry-run --json
 xhs-boards rollback /tmp/plan.json.state.json --delay 2.0 --json
 xhs-boards rollback /tmp/plan.json.state.json --delete-created-boards --delay 2.0 --json
+
+# ─── 全量离线归档下载（正文 Markdown + 全部图片/实况图 + 高清 MP4 视频） ──
+xhs-boards export --board 美食清单 --out ./xhs_archive --dry-run --json
+xhs-boards export --board 美食清单 --out ./xhs_archive --with-comments --delay 2.0 --json
+xhs-boards export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
+xhs-boards export --from-snapshot /tmp/xhs_inventory.json --out ./xhs_archive --json
+xhs-boards export --likes --max-pages 5 --out ./xhs_archive --no-video --json
+xhs-boards export --note <note_id> --out ./xhs_archive --with-comments --json
+```
+
+### 离线归档目录结构示例
+
+```text
+xhs_archive/
+├── INDEX.md                              # 总索引（按专辑汇总篇数、媒体数与体积）
+├── .export_index.json                    # 增量与断点续传状态（重跑自动跳过已归档笔记）
+├── 美食清单/
+│   ├── INDEX.md                          # 专辑内全部笔记目录
+│   └── 2026-12-10_笔记标题_<note_id>/
+│       ├── note.md                       # YAML Frontmatter + 正文 + 本地图片/视频/评论
+│       ├── metadata.json                 # 结构化元数据与媒体详情
+│       ├── images/
+│       │   ├── 01.webp                   # 按 Content-Type 自动匹配 .jpg/.webp/.png
+│       │   └── 01_live.mp4               # 实况图动态视频（--no-live-photo 可跳过）
+│       └── video.mp4                     # 高清原视频（--no-video 可跳过）
+└── _未归类/
 ```
 
 ---

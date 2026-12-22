@@ -1,15 +1,17 @@
 ---
 name: xhs-boards
 description: >-
-  Standalone tool to manage and organize Xiaohongshu (小红书) collection albums
-  (收藏夹 / 专辑) and liked notes (赞过) directly via native signed Web APIs —
-  login via browser cookies or stdin paste, run full or incremental inventories,
-  audit liked-only notes, inspect ambiguous note bodies/tags, create/update/delete
-  albums, atomically move notes between albums, promote high-value likes into
-  albums, execute confirmed batch plans with checkpointing, and safely rollback
-  changes. Use whenever the user wants to organize Xiaohongshu favorites,
-  mine/organize liked posts, run weekly incremental cleanup, create/rename/delete
-  albums, or undo a batch move.
+  Standalone tool to manage, organize, and offline-archive Xiaohongshu (小红书)
+  collection albums (收藏夹 / 专辑) and liked notes (赞过) directly via native
+  signed Web APIs — login via browser cookies or stdin paste, run full or
+  incremental inventories, audit liked-only notes, inspect ambiguous note
+  bodies/tags, create/update/delete albums, atomically move notes between
+  albums, promote high-value likes into albums, execute confirmed batch plans
+  with checkpointing, safely rollback changes, and export full notes (Markdown,
+  metadata, all high-res images, Live Photos, HD MP4 videos, and optional
+  comments) to local album-mirrored folders. Use whenever the user wants to
+  organize Xiaohongshu favorites, mine liked posts, backup/download Xiaohongshu
+  notes/images/videos locally, or undo a batch move.
 ---
 
 # xhs-boards — Xiaohongshu Album & Likes Organizer (小红书收藏夹 & 赞过整理)
@@ -129,6 +131,29 @@ xhs-boards apply /tmp/xhs_likes_plan.json --delay 2.5 --verify --json
 
 ---
 
+## Workflow C: Full Offline Archival (全量离线下载：正文 + 多图 + 实况 + 视频 + 评论)
+
+When the user wants a permanent local backup (Obsidian / Notion / local AI knowledge base / anti-deletion archive) rather than just in-App album organization, use `xhs-boards export`.
+
+1. **Always `--dry-run` first** to show how many notes will be downloaded and confirm scope (specific `--board`, `--all-boards`, `--likes`, or `--from-snapshot`) and media options (`--with-comments`, `--no-video`, `--no-live-photo`, `--no-media`).
+2. **Run with safe pacing** (`--delay >= 2.0`):
+   ```bash
+   # Preview first
+   xhs-boards export --board "美食清单" --out ./xhs_archive --dry-run --json
+
+   # Download full Markdown + all images + Live Photos + HD MP4 videos + top comments
+   xhs-boards export --board "美食清单" --out ./xhs_archive --with-comments --delay 2.0 --json
+
+   # Backup all albums (+ uncategorized favorites)
+   xhs-boards export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
+
+   # Reuse an existing inventory/likes JSON snapshot to avoid re-fetching album lists
+   xhs-boards export --from-snapshot /tmp/xhs_inventory.json --out ./xhs_archive --delay 2.0 --json
+   ```
+3. **Automatic resume & incremental skip**: Each exported note is saved immediately into `<out>/.export_index.json` and indexed in `<out>/INDEX.md` + `<out>/<album>/INDEX.md`. Re-running the exact same command skips already-archived notes (0 extra API calls) unless `--force` is passed. If paused by `verification_required`, solve verification in browser and re-run the same command to resume seamlessly.
+
+---
+
 ## Command Reference
 
 | Command | Description | Example |
@@ -148,6 +173,7 @@ xhs-boards apply /tmp/xhs_likes_plan.json --delay 2.5 --verify --json
 | `xhs-boards move <target> <nid>...` | Add to album, `--from <src>` to move, `--collect-first` for likes | `xhs-boards move <dst> <nid> --from <src> --verify` |
 | `xhs-boards apply <plan.json>` | Execute batch plan (`--dry-run`, `--resume`, `--delay`, `--verify`) | `xhs-boards apply /tmp/plan.json --delay 2.5 --verify` |
 | `xhs-boards rollback <state.json>` | Undo a previous `apply` run in reverse order (`--dry-run`, `--resume`) | `xhs-boards rollback /tmp/plan.json.state.json --dry-run` |
+| `xhs-boards export` | Download full notes (Markdown, images, Live Photos, HD videos, comments) | `xhs-boards export --board 美食清单 --out ./archive --with-comments` |
 
 ---
 

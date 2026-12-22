@@ -1,3 +1,3 @@
-"""xhs-boards: Standalone Xiaohongshu collection album & likes organizer."""
+"""xhs-boards: Standalone Xiaohongshu collection album, likes & offline archive tool."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

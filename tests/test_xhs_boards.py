@@ -1,4 +1,4 @@
-"""Offline unit tests for xhs-boards v0.3.0 (zero network calls)."""
+"""Offline unit tests for xhs-boards v0.4.0 (zero network calls)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ from typing import Any
 
 import click
 import pytest
+import yaml
 
 from xhs_boards.cli import (
     BOARD_ID_RE,
     MAX_BOARD_NAME_LEN,
     _build_rollback_actions,
+    _collect_candidates_from_snapshot,
     _merge_watermark_ids,
     _normalize_board,
     _normalize_note,
@@ -21,7 +23,7 @@ from xhs_boards.cli import (
     _resolve_board_ref,
     _validate_plan,
 )
-from xhs_boards.client import BoardClient
+from xhs_boards.client import BoardClient, _infer_media_ext
 from xhs_boards.cookies import (
     cookies_to_string,
     load_saved_cookies,
@@ -29,6 +31,17 @@ from xhs_boards.cookies import (
     parse_cookie_input,
     save_cookies,
     save_watermark,
+)
+from xhs_boards.exporter import (
+    export_note,
+    extract_note_media,
+    is_note_exported,
+    load_export_index,
+    normalize_comments,
+    rebuild_indexes,
+    render_note_markdown,
+    sanitize_filename,
+    save_export_index,
 )
 
 
@@ -267,3 +280,248 @@ def test_build_rollback_actions_lifo():
 
 def test_max_board_name_len_constant():
     assert MAX_BOARD_NAME_LEN == 12
+
+
+def test_sanitize_filename():
+    assert sanitize_filename('A/B:C*D?"E<F>G|H') == "A B C D E F G H"
+    assert sanitize_filename("   ...   ", fallback="untitled") == "untitled"
+    assert len(sanitize_filename("超长标题" * 20, max_len=20)) <= 20
+
+
+def test_infer_media_ext():
+    assert _infer_media_ext("image/webp; charset=utf-8", "https://cdn.example/x", ".bin") == ".webp"
+    assert _infer_media_ext("image/jpeg", "https://cdn.example/x", ".bin") == ".jpg"
+    assert _infer_media_ext("video/mp4", "https://cdn.example/x", ".bin") == ".mp4"
+    assert _infer_media_ext("application/octet-stream", "https://cdn.example/clip.mov?q=1", ".bin") == ".mov"
+    assert _infer_media_ext("", "https://cdn.example/noext", ".jpg") == ".jpg"
+
+
+def test_extract_note_media_images_live_and_video():
+    raw_detail = {
+        "items": [
+            {
+                "id": "000000000000000000000001",
+                "note_card": {
+                    "note_id": "000000000000000000000001",
+                    "title": "实测：多图与视频导出",
+                    "desc": "完整正文内容 #效率",
+                    "type": "video",
+                    "time": 1766000000000,
+                    "tag_list": [{"name": "AI工具"}, {"name": "归档"}],
+                    "user": {"nickname": "测试作者", "user_id": "333333333333333333333333"},
+                    "interact_info": {
+                        "liked_count": "120",
+                        "collected_count": "88",
+                        "comment_count": "9",
+                    },
+                    "image_list": [
+                        {
+                            "width": 1080,
+                            "height": 1440,
+                            "url_default": "https://cdn.example/default.webp",
+                            "info_list": [
+                                {"image_scene": "WB_PRV", "url": "https://cdn.example/prv.webp"},
+                                {"image_scene": "WB_DFT", "url": "https://cdn.example/dft.webp"},
+                            ],
+                            "live_photo": True,
+                            "stream": {
+                                "EF4": [
+                                    {
+                                        "master_url": "https://cdn.example/live_ef4.mp4",
+                                        "backup_urls": ["https://cdn.example/live_bak.mp4"],
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "video": {
+                        "capa": {"duration": 42},
+                        "media": {
+                            "stream": {
+                                "EF5": [
+                                    {
+                                        "quality_type": "HD",
+                                        "width": 720,
+                                        "height": 1280,
+                                        "size": 1000,
+                                        "master_url": "https://cdn.example/ef5.mp4",
+                                    }
+                                ],
+                                "EF4": [
+                                    {
+                                        "quality_type": "HD",
+                                        "width": 1080,
+                                        "height": 1920,
+                                        "size": 5000,
+                                        "master_url": "https://cdn.example/ef4_hd.mp4",
+                                        "backup_urls": ["https://cdn.example/ef4_bak.mp4"],
+                                    }
+                                ],
+                            }
+                        },
+                        "consumer": {"origin_video_key": "origin/sample.mp4"},
+                    },
+                },
+            }
+        ]
+    }
+    res = extract_note_media(raw_detail)
+    assert res["meta"]["title"] == "实测：多图与视频导出"
+    assert res["meta"]["tags"] == ["AI工具", "归档"]
+    assert len(res["images"]) == 1
+    assert res["images"][0]["urls"][0] == "https://cdn.example/dft.webp"
+    assert res["images"][0]["live_photo"] is True
+    assert res["images"][0]["live_urls"][0] == "https://cdn.example/live_ef4.mp4"
+    assert res["video"] is not None
+    # EF4 preferred ahead of EF5 for maximum playback compatibility
+    assert res["video"]["urls"][0] == "https://cdn.example/ef4_hd.mp4"
+    assert "https://cdn.example/ef4_bak.mp4" in res["video"]["urls"]
+    assert "https://sns-video-bd.xhscdn.com/origin/sample.mp4" in res["video"]["urls"]
+
+
+def test_normalize_comments_and_render_markdown():
+    raw_comments = [
+        {
+            "id": "c1",
+            "content": "项目地址在这里",
+            "like_count": "25",
+            "create_time": 1766000000000,
+            "user_info": {"nickname": "测试作者", "user_id": "u_author"},
+            "sub_comments": [
+                {
+                    "id": "c1_1",
+                    "content": "感谢分享！",
+                    "like_count": "2",
+                    "create_time": 1766000100000,
+                    "user_info": {"nickname": "读者A", "user_id": "u_reader"},
+                }
+            ],
+        }
+    ]
+    cmts = normalize_comments(raw_comments, note_author_id="u_author")
+    assert cmts[0]["is_author"] is True
+    assert cmts[0]["replies"][0]["is_author"] is False
+
+    md = render_note_markdown(
+        {
+            "note_id": "000000000000000000000001",
+            "title": "标题: 带冒号与引号\"测试\"",
+            "desc": "正文第一段",
+            "type": "video",
+            "author": "测试作者",
+            "author_id": "u_author",
+            "publish_date": "2025-12-17",
+            "tags": ["AI工具"],
+            "likes": "99",
+            "collected_count": "50",
+            "comment_count": "1",
+            "url": "https://www.xiaohongshu.com/explore/000000000000000000000001",
+        },
+        album_names=["AI工具"],
+        image_files=["images/01.webp"],
+        live_files=[(1, "images/01_live.mp4")],
+        video_file="video.mp4",
+        comments=cmts,
+    )
+    # Frontmatter must parse cleanly as YAML even with colons/quotes in title
+    fm_block = md.split("---")[1]
+    parsed_fm = yaml.safe_load(fm_block)
+    assert parsed_fm["title"] == '标题: 带冒号与引号"测试"'
+    assert parsed_fm["albums"] == ["AI工具"]
+    assert "![图 1](images/01.webp)" in md
+    assert "images/01_live.mp4" in md
+    assert '<video src="video.mp4" controls' in md
+    assert "`[作者]`" in md
+
+
+def test_export_note_and_rebuild_indexes_offline(tmp_path: Path):
+    class FakeExportClient(BoardClient):
+        def __init__(self) -> None:
+            pass
+
+        def get_note_detail(self, note_id: str, *, xsec_token: str = "", xsec_source: str = "pc_board") -> dict[str, Any]:
+            return {
+                "items": [
+                    {
+                        "id": note_id,
+                        "note_card": {
+                            "note_id": note_id,
+                            "title": "离线归档样例",
+                            "desc": "这是正文内容。",
+                            "type": "video",
+                            "time": 1766000000000,
+                            "tag_list": [{"name": "归档"}],
+                            "user": {"nickname": "博主", "user_id": "u1"},
+                            "interact_info": {"liked_count": "10", "collected_count": "5", "comment_count": "1"},
+                            "image_list": [
+                                {
+                                    "url_default": "https://cdn.example/cover.webp",
+                                    "live_photo": True,
+                                    "stream": {"EF4": [{"master_url": "https://cdn.example/live.mp4"}]},
+                                }
+                            ],
+                            "video": {
+                                "media": {"stream": {"EF4": [{"master_url": "https://cdn.example/v.mp4"}]}},
+                            },
+                        },
+                    }
+                ]
+            }
+
+        def list_note_comments(self, note_id: str, *, xsec_token: str = "", max_pages: int = 2) -> list[dict[str, Any]]:
+            return [{"id": "c1", "content": "置顶补充", "like_count": "8", "user_info": {"nickname": "博主", "user_id": "u1"}}]
+
+        def download_media(self, urls: list[str], dest_base: Path, *, fallback_ext: str = ".bin", timeout: float = 120.0) -> tuple[Path, int]:
+            dest_base.parent.mkdir(parents=True, exist_ok=True)
+            ext = ".webp" if urls[0].endswith(".webp") else ".mp4"
+            p = dest_base.with_suffix(ext)
+            data = b"mock-media-bytes"
+            p.write_bytes(data)
+            return p, len(data)
+
+    client = FakeExportClient()
+    rec = export_note(
+        client,
+        note_id="000000000000000000000001",
+        out_dir=tmp_path,
+        album_name="学习资料",
+        with_comments=True,
+    )
+    assert rec["images_count"] == 1
+    assert rec["live_photos_count"] == 1
+    assert rec["has_video"] is True
+    assert rec["comments_count"] == 1
+    assert (tmp_path / rec["note_md"]).is_file()
+    assert (tmp_path / rec["dir"] / "metadata.json").is_file()
+    assert (tmp_path / rec["dir"] / "video.mp4").is_file()
+    assert (tmp_path / rec["dir"] / "images" / "01.webp").is_file()
+    assert (tmp_path / rec["dir"] / "images" / "01_live.mp4").is_file()
+
+    idx = load_export_index(tmp_path)
+    idx["notes"][rec["note_id"]] = rec
+    save_export_index(tmp_path, idx)
+    assert is_note_exported(tmp_path, load_export_index(tmp_path), rec["note_id"]) is True
+
+    rebuild_indexes(tmp_path, idx)
+    assert (tmp_path / "INDEX.md").is_file()
+    assert (tmp_path / "学习资料" / "INDEX.md").is_file()
+    assert "离线归档样例" in (tmp_path / "学习资料" / "INDEX.md").read_text(encoding="utf-8")
+
+
+def test_collect_candidates_from_snapshot():
+    inv = {
+        "boards": [
+            {"id": "111111111111111111111111", "name": "美食", "note_ids": ["n1"]},
+            {"id": "222222222222222222222222", "name": "效率", "note_ids": ["n2"]},
+        ],
+        "favorites": [
+            {"note_id": "n1", "xsec_token": "t1"},
+            {"note_id": "n2", "xsec_token": "t2"},
+            {"note_id": "n3", "xsec_token": "t3"},
+        ],
+        "uncategorized_favorites": [{"note_id": "n3", "xsec_token": "t3"}],
+    }
+    all_cands = _collect_candidates_from_snapshot(inv, board_filters=(), include_uncategorized=True)
+    assert [(c["note_id"], c["album"]) for c in all_cands] == [("n1", "美食"), ("n2", "效率"), ("n3", "_未归类")]
+    only_food = _collect_candidates_from_snapshot(inv, board_filters=("美食",), include_uncategorized=True)
+    assert [(c["note_id"], c["album"], c["xsec_token"]) for c in only_food] == [("n1", "美食", "t1")]

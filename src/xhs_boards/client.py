@@ -6,7 +6,9 @@ import json
 import logging
 import random
 import time
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from xhshow import CryptoConfig, SessionManager, Xhshow
@@ -458,3 +460,126 @@ class BoardClient:
 
     def unlike_note(self, note_id: str) -> Any:
         return self._api_json_write("POST", "/api/sns/web/v1/note/dislike", {"note_oid": note_id})
+
+    # ─── Comments & Media Download ────────────────────────────────────────
+
+    def list_note_comments(
+        self,
+        note_id: str,
+        *,
+        xsec_token: str = "",
+        max_pages: int = 2,
+    ) -> list[dict[str, Any]]:
+        comments: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        cursor = ""
+        pages = 0
+        while pages < max_pages:
+            res = self._api_get(
+                "/api/sns/web/v2/comment/page",
+                {
+                    "note_id": note_id,
+                    "cursor": cursor,
+                    "top_comment_id": "",
+                    "image_formats": "jpg,webp,avif",
+                    "xsec_token": xsec_token,
+                },
+            )
+            pages += 1
+            batch = (res.get("comments") or []) if isinstance(res, dict) else []
+            added = 0
+            for c in batch:
+                cid = str(c.get("id") or "")
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    comments.append(c)
+                    added += 1
+            has_more = bool(res.get("has_more")) if isinstance(res, dict) else False
+            next_cursor = str(res.get("cursor") or "") if isinstance(res, dict) else ""
+            if not has_more or not next_cursor or next_cursor == cursor or added == 0:
+                break
+            cursor = next_cursor
+        return comments
+
+    def download_media(
+        self,
+        urls: list[str],
+        dest_base: Path,
+        *,
+        fallback_ext: str = ".bin",
+        timeout: float = 120.0,
+    ) -> tuple[Path, int]:
+        """Stream-download a media file from primary/backup CDN URLs atomically."""
+        candidates = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
+        if not candidates:
+            raise XhsApiError("No downloadable media URL provided.")
+
+        dest_base.parent.mkdir(parents=True, exist_ok=True)
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Referer": f"{HOME_URL}/",
+            "Accept": "*/*",
+        }
+        last_err: Exception | None = None
+
+        for url in candidates:
+            tmp_path: Path | None = None
+            try:
+                with httpx.stream(
+                    "GET",
+                    url,
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=timeout,
+                ) as resp:
+                    if resp.status_code != 200:
+                        last_err = XhsApiError(f"Media HTTP {resp.status_code} for {url[:80]}")
+                        continue
+                    ext = _infer_media_ext(resp.headers.get("content-type", ""), url, fallback_ext)
+                    final_path = dest_base.with_suffix(ext)
+                    tmp_path = final_path.with_name(f"{final_path.name}.part")
+                    total_bytes = 0
+                    with tmp_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if chunk:
+                                fh.write(chunk)
+                                total_bytes += len(chunk)
+                    if total_bytes <= 0:
+                        tmp_path.unlink(missing_ok=True)
+                        last_err = XhsApiError(f"Empty media response for {url[:80]}")
+                        continue
+                    tmp_path.replace(final_path)
+                    return final_path, total_bytes
+            except Exception as exc:
+                last_err = exc
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+
+        raise XhsApiError(f"Failed to download media after {len(candidates)} URL(s): {last_err}")
+
+
+_CONTENT_TYPE_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/avif": ".avif",
+    "image/heic": ".heic",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+}
+_KNOWN_URL_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".mp4", ".mov", ".webm"}
+
+
+def _infer_media_ext(content_type: str, url: str, fallback_ext: str) -> str:
+    ct = content_type.split(";", 1)[0].strip().lower()
+    if ct in _CONTENT_TYPE_EXT:
+        return _CONTENT_TYPE_EXT[ct]
+    path_ext = Path(urlparse(url).path).suffix.lower()
+    if path_ext == ".jpeg":
+        return ".jpg"
+    if path_ext in _KNOWN_URL_EXTS:
+        return path_ext
+    return fallback_ext if fallback_ext.startswith(".") else f".{fallback_ext}"

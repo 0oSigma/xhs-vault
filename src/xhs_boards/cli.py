@@ -1,10 +1,11 @@
 """
-xhs-boards CLI: Standalone Xiaohongshu (小红书) collection album & likes organizer.
+xhs-boards CLI: Standalone Xiaohongshu (小红书) collection album, likes & offline archive tool.
 
 Commands:
   Auth:      login (browser / --from-stdin / --cookie-file), status, logout
   Albums:    list, info, notes, create, update, delete, move
   Discovery: inventory (--incremental), likes (--incremental), inspect
+  Archive:   export (Markdown + images + Live Photos + HD videos + optional comments)
   Batch:     apply (create_boards, moves, promote_likes, unfavorites, unlikes), rollback
 """
 
@@ -39,6 +40,16 @@ from .exceptions import (
     NeedVerifyError,
     SessionExpiredError,
     XhsApiError,
+)
+from .exporter import (
+    LIKES_DIR,
+    SINGLE_NOTES_DIR,
+    UNCATEGORIZED_DIR,
+    export_note,
+    is_note_exported,
+    load_export_index,
+    rebuild_indexes,
+    save_export_index,
 )
 
 BOARD_ID_RE = re.compile(r"^[0-9a-f]{24}$")
@@ -1526,6 +1537,382 @@ def cmd_rollback(
                     "failed_count": len(rb_state["failed"]),
                     "failed": rb_state["failed"],
                     "rollback_state_file": str(rb_path),
+                },
+            },
+            as_json=as_json,
+            as_yaml=as_yaml,
+        )
+    except Exception as exc:
+        _emit_error(_error_code(exc), str(exc), as_json=as_json, as_yaml=as_yaml)
+
+
+# ─── Offline Archive Export Command ───────────────────────────────────────────
+
+
+def _collect_candidates_from_snapshot(
+    snap: dict[str, Any],
+    *,
+    board_filters: tuple[str, ...],
+    include_uncategorized: bool,
+) -> list[dict[str, Any]]:
+    """Build export candidates from an existing `inventory` or `likes` snapshot JSON."""
+    candidates: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def add_candidate(
+        nid: str,
+        *,
+        album: str,
+        xsec_token: str = "",
+        xsec_source: str = "pc_collect",
+        fallback_note: dict[str, Any] | None = None,
+    ) -> None:
+        if not nid:
+            return
+        if nid in by_id:
+            if album not in by_id[nid]["all_albums"]:
+                by_id[nid]["all_albums"].append(album)
+            if xsec_token and not by_id[nid]["xsec_token"]:
+                by_id[nid]["xsec_token"] = xsec_token
+                by_id[nid]["xsec_source"] = xsec_source
+            return
+        entry = {
+            "note_id": nid,
+            "album": album,
+            "all_albums": [album],
+            "xsec_token": xsec_token,
+            "xsec_source": xsec_source,
+            "fallback_note": fallback_note or {"note_id": nid},
+        }
+        by_id[nid] = entry
+        candidates.append(entry)
+
+    # Likes snapshot
+    if "likes" in snap and "boards" in snap and "favorites" not in snap:
+        source_notes = snap.get("likes") or []
+        for n in source_notes:
+            nid = str(n.get("note_id") or "")
+            nboards = [b.get("name") for b in (n.get("boards") or []) if isinstance(b, dict) and b.get("name")]
+            if board_filters:
+                matched = [bn for bn in nboards if bn in board_filters]
+                if not matched:
+                    continue
+                album_name = matched[0]
+            else:
+                album_name = nboards[0] if nboards else LIKES_DIR
+            add_candidate(
+                nid,
+                album=album_name,
+                xsec_token=str(n.get("xsec_token") or ""),
+                xsec_source="pc_like",
+                fallback_note=n,
+            )
+        return candidates
+
+    # Inventory snapshot
+    fav_lookup: dict[str, dict[str, Any]] = {}
+    for f in snap.get("favorites") or []:
+        if isinstance(f, dict) and f.get("note_id"):
+            fav_lookup[str(f["note_id"])] = f
+
+    snap_boards = snap.get("boards") or []
+    selected_boards = snap_boards
+    if board_filters:
+        wanted = set(board_filters)
+        selected_boards = [b for b in snap_boards if b.get("id") in wanted or b.get("name") in wanted]
+        if not selected_boards:
+            raise click.ClickException(f"No matching albums in snapshot for: {', '.join(board_filters)}")
+
+    for b in selected_boards:
+        bname = str(b.get("name") or b.get("id") or UNCATEGORIZED_DIR)
+        for nid in b.get("note_ids") or []:
+            fb = fav_lookup.get(str(nid), {"note_id": str(nid)})
+            add_candidate(
+                str(nid),
+                album=bname,
+                xsec_token=str(fb.get("xsec_token") or ""),
+                xsec_source="pc_collect" if fb.get("xsec_token") else "pc_board",
+                fallback_note=fb,
+            )
+
+    if include_uncategorized and not board_filters:
+        for u in snap.get("uncategorized_favorites") or []:
+            nid = str(u.get("note_id") or "")
+            add_candidate(
+                nid,
+                album=UNCATEGORIZED_DIR,
+                xsec_token=str(u.get("xsec_token") or ""),
+                xsec_source="pc_collect",
+                fallback_note=u,
+            )
+
+    return candidates
+
+
+@cli.command("export")
+@click.option("--board", "board_refs", multiple=True, help="Export specific album(s) by ID or unique name (repeatable).")
+@click.option("--all-boards", is_flag=True, default=False, help="Export all collection albums.")
+@click.option(
+    "--include-uncategorized",
+    is_flag=True,
+    default=False,
+    help="Also include uncategorized favorites under _未归类/ (with --all-boards or --from-snapshot).",
+)
+@click.option("--likes", "from_likes", is_flag=True, default=False, help="Export liked notes under _赞过/.")
+@click.option("--from-snapshot", "snapshot_file", default=None, help="Reuse an existing inventory/likes JSON snapshot.")
+@click.option("--note", "note_ids", multiple=True, help="Export specific note ID(s) directly (repeatable).")
+@click.option("--xsec-token", default="", help="Optional xsec_token when exporting a single --note.")
+@click.option("--out", "out_dir", default="./xhs_archive", show_default=True, help="Local destination archive directory.")
+@click.option("--with-comments", is_flag=True, default=False, help="Also archive top comments and author replies.")
+@click.option("--comment-pages", default=2, show_default=True, type=int, help="Max comment pages per note (with --with-comments).")
+@click.option("--no-media", is_flag=True, default=False, help="Export Markdown and metadata only (skip all images/videos).")
+@click.option("--no-video", is_flag=True, default=False, help="Skip downloading MP4 video files.")
+@click.option("--no-live-photo", is_flag=True, default=False, help="Skip downloading Live Photo video clips.")
+@click.option("--max-pages", default=10, show_default=True, type=int, help="Max pages when fetching --likes or --include-uncategorized.")
+@click.option("--limit", default=0, show_default=True, type=int, help="Export at most N pending notes (0 = unlimited).")
+@click.option("--force", is_flag=True, default=False, help="Re-download notes even if already archived in .export_index.json.")
+@click.option("--delay", default=2.0, show_default=True, type=float, help="Base delay (seconds) between note detail requests.")
+@click.option("--dry-run", is_flag=True, default=False, help="Preview how many notes will be exported without downloading.")
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--yaml", "as_yaml", is_flag=True)
+def cmd_export(
+    board_refs: tuple[str, ...],
+    all_boards: bool,
+    include_uncategorized: bool,
+    from_likes: bool,
+    snapshot_file: str | None,
+    note_ids: tuple[str, ...],
+    xsec_token: str,
+    out_dir: str,
+    with_comments: bool,
+    comment_pages: int,
+    no_media: bool,
+    no_video: bool,
+    no_live_photo: bool,
+    max_pages: int,
+    limit: int,
+    force: bool,
+    delay: float,
+    dry_run: bool,
+    as_json: bool,
+    as_yaml: bool,
+) -> None:
+    """Download notes (Markdown, metadata, all images, Live Photos, HD videos, optional comments) to local folders."""
+    try:
+        if not any([board_refs, all_boards, from_likes, snapshot_file, note_ids]):
+            raise click.ClickException(
+                "Specify what to export: --board <name_or_id>, --all-boards, --likes, --from-snapshot <file>, or --note <id>."
+            )
+
+        out_path = Path(out_dir).expanduser().resolve()
+        index = load_export_index(out_path)
+        candidates: list[dict[str, Any]] = []
+        seen_ids: dict[str, dict[str, Any]] = {}
+
+        def enqueue(entry: dict[str, Any]) -> None:
+            nid = entry["note_id"]
+            if not nid:
+                return
+            if nid in seen_ids:
+                for a in entry["all_albums"]:
+                    if a not in seen_ids[nid]["all_albums"]:
+                        seen_ids[nid]["all_albums"].append(a)
+                if entry.get("xsec_token") and not seen_ids[nid].get("xsec_token"):
+                    seen_ids[nid]["xsec_token"] = entry["xsec_token"]
+                    seen_ids[nid]["xsec_source"] = entry["xsec_source"]
+                return
+            seen_ids[nid] = entry
+            candidates.append(entry)
+
+        if snapshot_file:
+            snap = json.loads(Path(snapshot_file).read_text(encoding="utf-8"))
+            for item in _collect_candidates_from_snapshot(
+                snap, board_filters=board_refs, include_uncategorized=include_uncategorized
+            ):
+                enqueue(item)
+
+        for nid in note_ids:
+            enqueue(
+                {
+                    "note_id": nid.strip(),
+                    "album": SINGLE_NOTES_DIR,
+                    "all_albums": [SINGLE_NOTES_DIR],
+                    "xsec_token": xsec_token,
+                    "xsec_source": "pc_feed",
+                    "fallback_note": {"note_id": nid.strip()},
+                }
+            )
+
+        need_remote_discovery = (not snapshot_file and (bool(board_refs) or all_boards)) or from_likes
+        with _open_client(delay=1.1) as client:
+            if need_remote_discovery:
+                uid = client.get_self_user_id()
+                if (not snapshot_file) and (board_refs or all_boards):
+                    boards = [_normalize_board(b) for b in client.list_user_boards(uid)]
+                    target_boards = (
+                        boards
+                        if all_boards
+                        else [_resolve_board_ref(ref, boards) for ref in board_refs]
+                    )
+                    categorized_ids: set[str] = set()
+                    for b in target_boards:
+                        if b["total"] <= 0:
+                            continue
+                        raw_bn, _, _ = client.list_board_notes(b["id"], fetch_all=True, max_pages=100)
+                        for rn in raw_bn:
+                            norm = _normalize_note(rn, xsec_source="pc_board")
+                            categorized_ids.add(norm["note_id"])
+                            enqueue(
+                                {
+                                    "note_id": norm["note_id"],
+                                    "album": b["name"],
+                                    "all_albums": [b["name"]],
+                                    "xsec_token": norm["xsec_token"],
+                                    "xsec_source": "pc_board",
+                                    "fallback_note": norm,
+                                }
+                            )
+                    if all_boards and include_uncategorized:
+                        raw_favs, _, _, _ = client.list_all_favorites(uid, max_pages=max_pages)
+                        for rf in raw_favs:
+                            norm = _normalize_note(rf, xsec_source="pc_collect")
+                            if norm["note_id"] not in categorized_ids:
+                                enqueue(
+                                    {
+                                        "note_id": norm["note_id"],
+                                        "album": UNCATEGORIZED_DIR,
+                                        "all_albums": [UNCATEGORIZED_DIR],
+                                        "xsec_token": norm["xsec_token"],
+                                        "xsec_source": "pc_collect",
+                                        "fallback_note": norm,
+                                    }
+                                )
+
+                if from_likes:
+                    raw_likes, _, _, _ = client.list_all_likes(uid, max_pages=max_pages)
+                    for rl in raw_likes:
+                        norm = _normalize_note(rl, xsec_source="pc_like")
+                        enqueue(
+                            {
+                                "note_id": norm["note_id"],
+                                "album": LIKES_DIR,
+                                "all_albums": [LIKES_DIR],
+                                "xsec_token": norm["xsec_token"],
+                                "xsec_source": "pc_like",
+                                "fallback_note": norm,
+                            }
+                        )
+
+            already_done = [c for c in candidates if (not force and is_note_exported(out_path, index, c["note_id"]))]
+            pending = [c for c in candidates if (force or not is_note_exported(out_path, index, c["note_id"]))]
+            if limit > 0:
+                pending = pending[:limit]
+
+            if dry_run:
+                _emit(
+                    {
+                        "ok": True,
+                        "schema_version": "1",
+                        "data": {
+                            "dry_run": True,
+                            "out_dir": str(out_path),
+                            "total_candidates": len(candidates),
+                            "already_exported": len(already_done),
+                            "to_export": len(pending),
+                            "by_album": dict(Counter(c["album"] for c in pending)),
+                            "options": {
+                                "download_images": not no_media,
+                                "download_video": not (no_media or no_video),
+                                "download_live_photo": not (no_media or no_live_photo),
+                                "with_comments": with_comments,
+                                "force": force,
+                            },
+                        },
+                    },
+                    as_json=as_json,
+                    as_yaml=as_yaml,
+                )
+                return
+
+            exported_records: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
+            total_bytes = 0
+
+            for idx, item in enumerate(pending):
+                if idx > 0:
+                    _sleep_paced(delay)
+                nid = item["note_id"]
+                try:
+                    rec = export_note(
+                        client,
+                        note_id=nid,
+                        out_dir=out_path,
+                        album_name=item["album"],
+                        all_album_names=item["all_albums"],
+                        xsec_token=item.get("xsec_token", ""),
+                        xsec_source=item.get("xsec_source", "pc_board"),
+                        fallback_note=item.get("fallback_note"),
+                        download_images=not no_media,
+                        download_video=not (no_media or no_video),
+                        download_live_photo=not (no_media or no_live_photo),
+                        with_comments=with_comments,
+                        comment_pages=comment_pages,
+                    )
+                    index["notes"][nid] = rec
+                    save_export_index(out_path, index)
+                    exported_records.append(rec)
+                    total_bytes += int(rec.get("bytes") or 0)
+                except (NeedVerifyError, IpBlockedError, SessionExpiredError) as exc:
+                    if exported_records:
+                        rebuild_indexes(out_path, index)
+                    _emit_error(
+                        _error_code(exc),
+                        f"Export paused on {nid} ({len(exported_records)}/{len(pending)} done): {exc}. "
+                        "Re-run the same command to resume automatically.",
+                        as_json=as_json,
+                        as_yaml=as_yaml,
+                    )
+                except Exception as exc:
+                    failed.append({"note_id": nid, "album": item["album"], "code": _error_code(exc), "error": str(exc)})
+
+            if exported_records or (out_path / "INDEX.md").exists() or index["notes"]:
+                rebuild_indexes(out_path, index)
+
+        _emit(
+            {
+                "ok": len(failed) == 0,
+                "schema_version": "1",
+                "data": {
+                    "out_dir": str(out_path),
+                    "index_md": str(out_path / "INDEX.md"),
+                    "total_candidates": len(candidates),
+                    "skipped_already_exported": len(already_done),
+                    "exported_count": len(exported_records),
+                    "images_downloaded": sum(int(r["images_count"]) for r in exported_records),
+                    "live_photos_downloaded": sum(int(r["live_photos_count"]) for r in exported_records),
+                    "videos_downloaded": sum(1 for r in exported_records if r["has_video"]),
+                    "comments_saved": sum(int(r["comments_count"]) for r in exported_records),
+                    "total_bytes": total_bytes,
+                    "failed_count": len(failed),
+                    "failed": failed,
+                    "exported": [
+                        {
+                            k: r[k]
+                            for k in (
+                                "note_id",
+                                "album",
+                                "title",
+                                "note_md",
+                                "images_count",
+                                "live_photos_count",
+                                "has_video",
+                                "comments_count",
+                                "bytes",
+                                "media_errors",
+                            )
+                        }
+                        for r in exported_records
+                    ],
                 },
             },
             as_json=as_json,

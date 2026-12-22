@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xhs-boards"
-version = "0.3.0"
-description = "Standalone CLI and Agent Skill for organizing Xiaohongshu (小红书) collection albums (收藏夹/专辑) and liked notes (赞过) via native signed Web APIs."
+version = "0.4.0"
+description = "Standalone CLI and Agent Skill for organizing Xiaohongshu (小红书) collection albums, liked notes, and full offline archival (Markdown + images + Live Photos + HD videos) via native signed Web APIs."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "0oSigma" }]
