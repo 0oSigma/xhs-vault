@@ -10,8 +10,8 @@ from typing import Any
 
 from .exceptions import SessionExpiredError
 
-OWN_CONFIG_DIR = ".xhs-boards"
-COMPAT_CONFIG_DIR = ".xiaohongshu-cli"
+OWN_CONFIG_DIR = ".xhs-vault"
+COMPAT_CONFIG_DIRS = (".xhs-boards", ".xhs-chat", ".xiaohongshu-cli")
 COOKIE_FILENAME = "cookies.json"
 WATERMARK_FILENAME = "watermark.json"
 
@@ -32,19 +32,19 @@ BROWSER_PRIORITY = (
 
 
 def get_config_dir() -> Path:
-    """Return (and create if missing) ~/.xhs-boards."""
+    """Return (and create if missing) ~/.xhs-vault."""
     d = Path.home() / OWN_CONFIG_DIR
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def get_cookie_path() -> Path:
-    """Return path to xhs-boards' own saved cookies file."""
+    """Return path to xhs-vault's own saved cookies file."""
     return get_config_dir() / COOKIE_FILENAME
 
 
 def get_watermark_path() -> Path:
-    """Return path to ~/.xhs-boards/watermark.json."""
+    """Return path to ~/.xhs-vault/watermark.json."""
     return get_config_dir() / WATERMARK_FILENAME
 
 
@@ -61,18 +61,19 @@ def _read_cookie_file(path: Path) -> dict[str, str] | None:
 
 
 def load_saved_cookies() -> dict[str, str] | None:
-    """Load saved cookies from ~/.xhs-boards/cookies.json, with fallback to ~/.xiaohongshu-cli/cookies.json."""
+    """Load saved cookies from ~/.xhs-vault/cookies.json, falling back to ~/.xhs-boards, ~/.xhs-chat, ~/.xiaohongshu-cli."""
     own = _read_cookie_file(get_cookie_path())
     if own:
         return own
-    compat = _read_cookie_file(Path.home() / COMPAT_CONFIG_DIR / COOKIE_FILENAME)
-    if compat:
-        return compat
+    for compat_dir in COMPAT_CONFIG_DIRS:
+        compat = _read_cookie_file(Path.home() / compat_dir / COOKIE_FILENAME)
+        if compat:
+            return compat
     return None
 
 
 def save_cookies(cookies: dict[str, str]) -> Path:
-    """Persist cookies to ~/.xhs-boards/cookies.json with 0600 permissions."""
+    """Persist cookies to ~/.xhs-vault/cookies.json with 0600 permissions."""
     path = get_cookie_path()
     payload: dict[str, Any] = {**cookies, "saved_at": time.time()}
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -81,7 +82,7 @@ def save_cookies(cookies: dict[str, str]) -> Path:
 
 
 def clear_cookies() -> bool:
-    """Delete ~/.xhs-boards/cookies.json if present."""
+    """Delete ~/.xhs-vault/cookies.json if present."""
     path = get_cookie_path()
     if path.exists():
         path.unlink()
@@ -160,16 +161,17 @@ def parse_cookie_input(raw_text: str) -> dict[str, str]:
 
 
 def load_watermark(user_id: str) -> dict[str, Any]:
-    """Load incremental inventory/likes watermark for a given user_id."""
-    path = get_watermark_path()
-    if not path.exists():
-        return {}
-    try:
-        all_wm = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(all_wm, dict) and isinstance(all_wm.get(user_id), dict):
-            return dict(all_wm[user_id])
-    except (OSError, json.JSONDecodeError):
-        pass
+    """Load incremental watermark for a given user_id (falls back to legacy ~/.xhs-boards/watermark.json)."""
+    candidates = [get_watermark_path(), Path.home() / ".xhs-boards" / WATERMARK_FILENAME]
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            all_wm = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(all_wm, dict) and isinstance(all_wm.get(user_id), dict):
+                return dict(all_wm[user_id])
+        except (OSError, json.JSONDecodeError):
+            continue
     return {}
 
 
@@ -191,6 +193,15 @@ def save_watermark(user_id: str, updates: dict[str, Any]) -> Path:
     path.write_text(json.dumps(all_wm, indent=2, ensure_ascii=False), encoding="utf-8")
     path.chmod(0o600)
     return path
+
+
+def save_chat_watermark(user_id: str, chat_key: str, last_store_id: int) -> Path:
+    """Persist monotonic per-chat store_id watermark inside ~/.xhs-vault/watermark.json."""
+    cur = load_watermark(user_id)
+    chat_map = dict(cur.get("chat_store_ids") or {})
+    prev = int(chat_map.get(chat_key) or 0)
+    chat_map[chat_key] = max(prev, int(last_store_id))
+    return save_watermark(user_id, {"chat_store_ids": chat_map})
 
 
 def available_browsers() -> tuple[str, ...]:
@@ -244,6 +255,6 @@ def extract_browser_cookies(source: str = "auto") -> tuple[str, dict[str, str]]:
     raise SessionExpiredError(
         f"No 'a1' cookie found for xiaohongshu.com in {source}{detail}. "
         "Either log in at https://www.xiaohongshu.com/ in Chrome and run "
-        "`xhs-boards login --cookie-source chrome`, or paste your Cookie header safely via "
-        "`pbpaste | xhs-boards login --from-stdin` (works for Safari / Windows / remote hosts)."
+        "`xhs-vault login --cookie-source chrome`, or paste your Cookie header safely via "
+        "`pbpaste | xhs-vault login --from-stdin` (works for Safari / Windows / remote hosts)."
     )

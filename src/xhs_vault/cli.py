@@ -1,11 +1,13 @@
 """
-xhs-boards CLI: Standalone Xiaohongshu (小红书) collection album, likes & offline archive tool.
+xhs-vault CLI: Standalone Xiaohongshu (小红书) personal knowledge vault —
+albums, likes curation, full offline archival & read-only group chat / DM digests.
 
 Commands:
   Auth:      login (browser / --from-stdin / --cookie-file), status, logout
   Albums:    list, info, notes, create, update, delete, move
   Discovery: inventory (--incremental), likes (--incremental), inspect
   Archive:   export (Markdown + images + Live Photos + HD videos + optional comments)
+  Chat (RO): chat groups, group-info, members, dms, history, export
   Batch:     apply (create_boards, moves, promote_likes, unfavorites, unlikes), rollback
 """
 
@@ -24,6 +26,7 @@ import click
 import yaml
 
 from . import __version__
+from .chat_cli import chat_group
 from .client import HOME_URL, MAX_BOARD_NAME_LEN, BoardClient
 from .cookies import (
     clear_cookies,
@@ -60,8 +63,8 @@ def _open_client(delay: float = 1.0) -> BoardClient:
     cookies = load_saved_cookies()
     if not cookies or not cookies.get("a1"):
         raise SessionExpiredError(
-            "No saved Xiaohongshu cookies found. Run: xhs-boards login --cookie-source chrome "
-            "(or: pbpaste | xhs-boards login --from-stdin)"
+            "No saved Xiaohongshu cookies found. Run: xhs-vault login --cookie-source chrome "
+            "(or: pbpaste | xhs-vault login --from-stdin)"
         )
     return BoardClient(cookies, request_delay=delay)
 
@@ -345,9 +348,12 @@ def _build_rollback_actions(
 
 
 @click.group()
-@click.version_option(version=__version__, prog_name="xhs-boards")
+@click.version_option(version=__version__, prog_name="xhs-vault")
 def cli() -> None:
-    """xhs-boards — Standalone Xiaohongshu collection album & likes organizer."""
+    """xhs-vault — Standalone Xiaohongshu albums, likes, offline archive & read-only chat CLI."""
+
+
+cli.add_command(chat_group)
 
 
 # ─── Auth Commands ────────────────────────────────────────────────────────────
@@ -434,7 +440,7 @@ def cmd_status(as_json: bool, as_yaml: bool) -> None:
             info = client.get_self_info()
         user = _normalize_user(info)
         if user["guest"] or not user["id"]:
-            raise SessionExpiredError("Saved cookies resolved to a guest session. Run: xhs-boards login")
+            raise SessionExpiredError("Saved cookies resolved to a guest session. Run: xhs-vault login")
         _emit(
             {"ok": True, "schema_version": "1", "data": {"authenticated": True, "user": user}},
             as_json=as_json,
@@ -448,7 +454,7 @@ def cmd_status(as_json: bool, as_yaml: bool) -> None:
 @click.option("--json", "as_json", is_flag=True)
 @click.option("--yaml", "as_yaml", is_flag=True)
 def cmd_logout(as_json: bool, as_yaml: bool) -> None:
-    """Clear ~/.xhs-boards/cookies.json."""
+    """Clear ~/.xhs-vault/cookies.json."""
     removed = clear_cookies()
     _emit(
         {"ok": True, "schema_version": "1", "data": {"logged_out": True, "removed_cookie_file": removed}},
@@ -556,7 +562,7 @@ def cmd_notes(board_ref: str, fetch_all: bool, max_pages: int, as_json: bool, as
 
 @cli.command("inventory")
 @click.option("--incremental", is_flag=True, default=False, help="Fetch only new favorites since the last saved watermark.")
-@click.option("--no-update-watermark", is_flag=True, default=False, help="Do not update ~/.xhs-boards/watermark.json.")
+@click.option("--no-update-watermark", is_flag=True, default=False, help="Do not update ~/.xhs-vault/watermark.json.")
 @click.option("--max-fav-pages", default=100, type=int, help="Max favorite pages to fetch.")
 @click.option("--max-board-pages", default=50, type=int, help="Max pages per album.")
 @click.option("--start-cursor", default="", help="Optional pagination cursor to resume older favorites.")
@@ -718,7 +724,7 @@ def cmd_inventory(
 
 @cli.command("likes")
 @click.option("--incremental", is_flag=True, default=False, help="Fetch only new liked notes since the last saved watermark.")
-@click.option("--no-update-watermark", is_flag=True, default=False, help="Do not update ~/.xhs-boards/watermark.json.")
+@click.option("--no-update-watermark", is_flag=True, default=False, help="Do not update ~/.xhs-vault/watermark.json.")
 @click.option("--max-pages", default=30, type=int, help="Max liked-note pages to fetch (default 30 ≈ 300 notes).")
 @click.option("--start-cursor", default="", help="Pagination cursor to fetch older likes.")
 @click.option(

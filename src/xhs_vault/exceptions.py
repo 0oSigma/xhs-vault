@@ -36,7 +36,7 @@ class IpBlockedError(XhsApiError):
 class SessionExpiredError(XhsApiError):
     """Raised when cookies are missing, expired, or resolve to a guest session."""
 
-    def __init__(self, message: str = "Session expired or not logged in. Run: xhs-boards login") -> None:
+    def __init__(self, message: str = "Session expired or not logged in. Run: xhs-vault login") -> None:
         super().__init__(message)
 
 

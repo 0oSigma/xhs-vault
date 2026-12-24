@@ -1,4 +1,4 @@
-"""Offline unit tests for xhs-boards v0.4.0 (zero network calls)."""
+"""Offline unit tests for xhs-vault v0.5.0 (zero network calls)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,15 @@ import click
 import pytest
 import yaml
 
-from xhs_boards.cli import (
+from xhs_vault.chat_cli import normalize_dm, normalize_group, resolve_group_ref
+from xhs_vault.chat_decoder import (
+    decode_message,
+    extract_shared_notes,
+    parse_since_to_ms,
+    render_shared_notes_markdown,
+    render_transcript_markdown,
+)
+from xhs_vault.cli import (
     BOARD_ID_RE,
     MAX_BOARD_NAME_LEN,
     _build_rollback_actions,
@@ -23,16 +31,17 @@ from xhs_boards.cli import (
     _resolve_board_ref,
     _validate_plan,
 )
-from xhs_boards.client import BoardClient, _infer_media_ext
-from xhs_boards.cookies import (
+from xhs_vault.client import BoardClient, VaultClient, _infer_media_ext, sign_request
+from xhs_vault.cookies import (
     cookies_to_string,
     load_saved_cookies,
     load_watermark,
     parse_cookie_input,
+    save_chat_watermark,
     save_cookies,
     save_watermark,
 )
-from xhs_boards.exporter import (
+from xhs_vault.exporter import (
     export_note,
     extract_note_media,
     is_note_exported,
@@ -525,3 +534,157 @@ def test_collect_candidates_from_snapshot():
     assert [(c["note_id"], c["album"]) for c in all_cands] == [("n1", "美食"), ("n2", "效率"), ("n3", "_未归类")]
     only_food = _collect_candidates_from_snapshot(inv, board_filters=("美食",), include_uncategorized=True)
     assert [(c["note_id"], c["album"], c["xsec_token"]) for c in only_food] == [("n1", "美食", "t1")]
+
+
+def test_chat_watermark_and_cookie_fallback_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    uid = "000000000000000000000099"
+
+    # Cookie fallback from legacy ~/.xhs-boards
+    boards_dir = tmp_path / ".xhs-boards"
+    boards_dir.mkdir()
+    (boards_dir / "cookies.json").write_text(
+        json.dumps({"a1": "legacy_boards_a1", "web_session": "legacy_sess"}), encoding="utf-8"
+    )
+    assert load_saved_cookies() == {"a1": "legacy_boards_a1", "web_session": "legacy_sess"}
+
+    # Monotonic chat store_id watermark
+    save_chat_watermark(uid, "group:1001", 500)
+    save_chat_watermark(uid, "group:1001", 420)
+    assert load_watermark(uid)["chat_store_ids"]["group:1001"] == 500
+    save_chat_watermark(uid, "group:1001", 610)
+    assert load_watermark(uid)["chat_store_ids"]["group:1001"] == 610
+
+
+def test_chat_decode_all_types_greeting_discover_and_long_cards():
+    members = {"u1": "成员甲", "u2": "成员乙"}
+    long_desc = "第一行标题摘要\n\n" + ("超长正文内容" * 30)
+    raw_msgs = [
+        {
+            "id": "m1",
+            "store_id": 10,
+            "created_at": 1766500000000,
+            "sender_id": "u1",
+            "content": json.dumps(
+                {
+                    "content_type": 0,
+                    "content": "看看这篇 https://www.xiaohongshu.com/explore/000000000000000000000002",
+                    "nickname": "成员甲",
+                }
+            ),
+        },
+        {
+            "id": "m2",
+            "store_id": 11,
+            "created_at": 1766500060000,
+            "sender_id": "u2",
+            "content": json.dumps(
+                {
+                    "content_type": 3,
+                    "content": json.dumps(
+                        {
+                            "id": "",
+                            "title": "",
+                            "desc": long_desc,
+                            "link": "xhsdiscover://item/discovery.000000000000000000000001?type=normal&anchorCommentId=abc",
+                            "noteType": "normal",
+                            "user": {"nickname": "作者A"},
+                        }
+                    ),
+                }
+            ),
+        },
+        {
+            "id": "m3",
+            "store_id": 12,
+            "created_at": 1766500120000,
+            "sender_id": "u1",
+            "content": json.dumps(
+                {
+                    "content_type": 1,
+                    "content": json.dumps(
+                        {
+                            "subType": "greeting",
+                            "image": "https://cdn.example/greet.png",
+                            "emojiKey": "[我来了R]",
+                        }
+                    ),
+                }
+            ),
+        },
+        {
+            "id": "m4",
+            "store_id": 13,
+            "created_at": 1766500180000,
+            "sender_id": "u1",
+            "content": json.dumps({"content_type": 10, "content": json.dumps({"content": "成员丙加入了群聊"})}),
+        },
+        {
+            "id": "m5",
+            "store_id": 14,
+            "created_at": 1766500240000,
+            "sender_id": "u2",
+            "revoked": True,
+            "content": json.dumps({"content_type": 0, "content": ""}),
+        },
+    ]
+
+    decoded = [decode_message(m, member_names=members, self_user_id="u1") for m in raw_msgs]
+    assert decoded[0]["kind"] == "text" and decoded[0]["is_self"] is True
+    # xhsdiscover:// canonicalized to standard explore URL and long desc trimmed to first line
+    assert decoded[1]["kind"] == "note_card"
+    assert decoded[1]["shared_note"]["note_id"] == "000000000000000000000001"
+    assert decoded[1]["shared_note"]["url"] == "https://www.xiaohongshu.com/explore/000000000000000000000001"
+    assert decoded[1]["shared_note"]["title"] == "第一行标题摘要"
+    # greeting emoji decoded cleanly instead of raw JSON
+    assert decoded[2]["kind"] == "sticker"
+    assert decoded[2]["text"] == "[表情] [我来了R]"
+    assert decoded[3]["kind"] == "system" and decoded[3]["is_system"] is True
+    assert decoded[4]["kind"] == "revoked" and decoded[4]["text"] == "[已撤回消息]"
+
+    notes = extract_shared_notes(decoded)
+    assert {n["note_id"] for n in notes} == {"000000000000000000000001", "000000000000000000000002"}
+
+    md = render_transcript_markdown(chat_kind="group", chat_id="1001", chat_name="测试群: A/B", messages=decoded)
+    fm = yaml.safe_load(md.split("---")[1])
+    assert fm["chat_name"] == "测试群: A/B"
+    assert fm["message_count"] == 5
+    sn_md = render_shared_notes_markdown("测试群", notes)
+    assert "第一行标题摘要" in sn_md
+
+
+def test_chat_paginate_backward_and_watermark_stop():
+    pages = [
+        {"out_message_list": [{"id": "m100", "store_id": 100, "created_at": 2000}, {"id": "m99", "store_id": 99, "created_at": 1900}]},
+        {"out_message_list": [{"id": "m98", "store_id": 98, "created_at": 1800}, {"id": "m97", "store_id": 97, "created_at": 1700}]},
+    ]
+    seen_last_ids: list[int] = []
+
+    class FakeVaultClient(VaultClient):
+        def __init__(self) -> None:
+            pass
+
+        def _api_get(self, uri: str, params: dict[str, Any] | None = None, *, referer: str | None = None) -> Any:
+            idx = len(seen_last_ids)
+            seen_last_ids.append(int((params or {})["last_id"]))
+            return pages[idx]
+
+    client = FakeVaultClient()
+    msgs, hit_wm, max_seen = client.list_group_messages(
+        "1001", max_store_id=100, stop_store_id=97, limit=10, max_pages=5
+    )
+    assert seen_last_ids == [100, 98]
+    assert hit_wm is True
+    assert max_seen == 100
+    assert [m["store_id"] for m in msgs] == [100, 99, 98]
+
+
+def test_chat_group_dm_normalization_and_signing():
+    g = normalize_group({"group_id": "100001", "max_store_id": 50, "info": {"group_name": "学习交流群", "user_num": 120}})
+    assert g["name"] == "学习交流群"
+    assert resolve_group_ref("学习", [g])["group_id"] == "100001"
+    d = normalize_dm({"chat_user_id": "u99", "max_store_id": 12, "info": {"nickname": "测试好友"}})
+    assert d["nickname"] == "测试好友"
+    assert parse_since_to_ms("2026-12-01") > 0
+    headers = sign_request("GET", "/api/im/web/chats/group", {"a1": "test_a1_1234567890abcdef"}, params={"limit": 10})
+    assert "x-s" in headers and "x-t" in headers

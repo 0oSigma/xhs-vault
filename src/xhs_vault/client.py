@@ -208,8 +208,10 @@ class BoardClient:
 
         raise XhsApiError(f"API error: {json.dumps(data, ensure_ascii=False)[:300]}", code=code, response=data)
 
-    def _api_get(self, uri: str, params: dict[str, Any] | None = None) -> Any:
+    def _api_get(self, uri: str, params: dict[str, Any] | None = None, *, referer: str | None = None) -> Any:
         headers = {**self._base_headers(), **sign_request("GET", uri, self.cookies, params=params)}
+        if referer:
+            headers["Referer"] = referer
         url = f"{EDITH_HOST}{build_uri(uri, params)}"
         return self._handle_response(self._request_with_retry("GET", url, headers=headers))
 
@@ -235,7 +237,7 @@ class BoardClient:
         info = self.get_self_info()
         uid = str(info.get("user_id") or info.get("userid") or "").strip()
         if not uid or info.get("guest"):
-            raise SessionExpiredError("Not logged in (guest session). Run: xhs-boards login --cookie-source chrome")
+            raise SessionExpiredError("Not logged in (guest session). Run: xhs-vault login --cookie-source chrome")
         return uid
 
     # ─── Boards (Albums) ──────────────────────────────────────────────────
@@ -556,6 +558,248 @@ class BoardClient:
                     tmp_path.unlink(missing_ok=True)
 
         raise XhsApiError(f"Failed to download media after {len(candidates)} URL(s): {last_err}")
+
+    # ─── Strictly READ-ONLY Web IM (Group Chats & DMs) ────────────────────
+    # Guarantee: NEVER sends messages, NEVER deletes messages, and NEVER calls
+    # /api/im/web/v2/messages/read (leaves unread badges untouched).
+
+    def list_group_chats(self, *, max_pages: int = 10, page_size: int = 100) -> tuple[list[dict[str, Any]], int]:
+        groups: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total = 0
+        chat_ref = f"{HOME_URL}/chat"
+        for page in range(max_pages):
+            res = self._api_get(
+                "/api/im/web/chats/group",
+                {"limit": page_size, "complete": "true", "page": page, "source": "pc"},
+                referer=chat_ref,
+            )
+            if not isinstance(res, dict):
+                break
+            total = int(res.get("total") or total)
+            batch = res.get("chats") or []
+            added = 0
+            for g in batch:
+                gid = str(g.get("group_id") or "")
+                if gid and gid not in seen:
+                    seen.add(gid)
+                    groups.append(g)
+                    added += 1
+            if added == 0 or len(groups) >= total or len(batch) < page_size:
+                break
+        return groups, total or len(groups)
+
+    def get_group_info(self, group_id: str) -> dict[str, Any]:
+        res = self._api_get(
+            "/api/im/web/chats/group/info",
+            {"group_ids": group_id},
+            referer=f"{HOME_URL}/chat",
+        )
+        if isinstance(res, dict):
+            imap = res.get("group_chat_info_map") or {}
+            if isinstance(imap, dict) and group_id in imap:
+                return imap[group_id]
+        return {}
+
+    def list_group_members(
+        self,
+        group_id: str,
+        *,
+        max_pages: int = 10,
+        page_size: int = 100,
+    ) -> tuple[list[dict[str, Any]], int]:
+        members: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total = 0
+        chat_ref = f"{HOME_URL}/chat"
+        for page in range(max_pages):
+            res = self._api_get(
+                "/api/im/web/v2/group/members",
+                {"group_id": group_id, "limit": page_size, "page": page},
+                referer=chat_ref,
+            )
+            if not isinstance(res, dict):
+                break
+            total = int(res.get("total") or total)
+            batch = res.get("user_infos") or []
+            added = 0
+            for m in batch:
+                uid = str(m.get("user_id") or "")
+                if uid and uid not in seen:
+                    seen.add(uid)
+                    members.append(m)
+                    added += 1
+            if added == 0 or len(members) >= total or len(batch) < page_size:
+                break
+        return members, total or len(members)
+
+    def list_dm_chats(self, *, max_pages: int = 10, page_size: int = 100) -> tuple[list[dict[str, Any]], int]:
+        dms: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total = 0
+        chat_ref = f"{HOME_URL}/chat"
+        for page in range(max_pages):
+            res = self._api_get(
+                "/api/im/web/v3/chats",
+                {"limit": page_size, "complete": "true", "page": page, "source": "pc"},
+                referer=chat_ref,
+            )
+            if not isinstance(res, dict):
+                break
+            total = int(res.get("total") or total)
+            batch = res.get("chats") or []
+            added = 0
+            for d in batch:
+                cid = str(d.get("chat_user_id") or "")
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    dms.append(d)
+                    added += 1
+            if added == 0 or len(dms) >= total or len(batch) < page_size:
+                break
+        return dms, total or len(dms)
+
+    def get_dm_info(self, chat_user_id: str) -> dict[str, Any]:
+        res = self._api_get(
+            "/api/im/web/v3/chats/info",
+            {"chat_user_ids": chat_user_id},
+            referer=f"{HOME_URL}/chat",
+        )
+        return res if isinstance(res, dict) else {}
+
+    def _paginate_chat_history(
+        self,
+        uri: str,
+        id_param_name: str,
+        target_id: str,
+        *,
+        max_store_id: int,
+        start_store_id: int = 0,
+        limit: int = 100,
+        max_pages: int = 10,
+        page_size: int = 50,
+        stop_store_id: int = 0,
+        since_ms: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        """Paginate IM history backward via last_id = min_store_id - 1."""
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        cursor_last_id = int(max_store_id)
+        effective_start = max(int(start_store_id), int(stop_store_id))
+        hit_watermark = False
+        max_seen_store_id = 0
+        chat_ref = f"{HOME_URL}/chat"
+
+        if cursor_last_id <= 0 or (stop_store_id > 0 and cursor_last_id <= stop_store_id):
+            return [], (stop_store_id > 0), cursor_last_id
+
+        for _ in range(max_pages):
+            if limit > 0 and len(collected) >= limit:
+                break
+            req_limit = min(page_size, limit - len(collected)) if limit > 0 else page_size
+            res = self._api_get(
+                uri,
+                {
+                    id_param_name: target_id,
+                    "last_id": cursor_last_id,
+                    "start_id": effective_start,
+                    "limit": max(1, req_limit),
+                },
+                referer=chat_ref,
+            )
+            batch = (res.get("out_message_list") or []) if isinstance(res, dict) else []
+            if not batch:
+                break
+
+            min_store: int | None = None
+            added = 0
+            stopped_early = False
+            ordered = sorted(batch, key=lambda m: int(m.get("store_id") or 0), reverse=True)
+            for m in ordered:
+                mid = str(m.get("id") or m.get("uuid") or "")
+                sid = int(m.get("store_id") or 0)
+                created = int(m.get("created_at") or 0)
+                if sid > max_seen_store_id:
+                    max_seen_store_id = sid
+                if min_store is None or (sid > 0 and sid < min_store):
+                    min_store = sid
+
+                if stop_store_id > 0 and sid > 0 and sid <= stop_store_id:
+                    hit_watermark = True
+                    stopped_early = True
+                    break
+                if since_ms > 0 and created > 0 and created < since_ms:
+                    stopped_early = True
+                    break
+                if mid and mid in seen_ids:
+                    continue
+                if mid:
+                    seen_ids.add(mid)
+                collected.append(m)
+                added += 1
+                if limit > 0 and len(collected) >= limit:
+                    stopped_early = True
+                    break
+
+            if stopped_early or added == 0 or min_store is None or min_store <= 1:
+                break
+            next_last = min_store - 1
+            if next_last >= cursor_last_id or (effective_start > 0 and next_last <= effective_start):
+                if stop_store_id > 0 and next_last <= stop_store_id:
+                    hit_watermark = True
+                break
+            cursor_last_id = next_last
+
+        return collected, hit_watermark, max_seen_store_id
+
+    def list_group_messages(
+        self,
+        group_id: str,
+        *,
+        max_store_id: int,
+        start_store_id: int = 0,
+        limit: int = 100,
+        max_pages: int = 10,
+        stop_store_id: int = 0,
+        since_ms: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        return self._paginate_chat_history(
+            "/api/im/web/red/group/messages/history",
+            "group_id",
+            group_id,
+            max_store_id=max_store_id,
+            start_store_id=start_store_id,
+            limit=limit,
+            max_pages=max_pages,
+            stop_store_id=stop_store_id,
+            since_ms=since_ms,
+        )
+
+    def list_dm_messages(
+        self,
+        chat_user_id: str,
+        *,
+        max_store_id: int,
+        start_store_id: int = 0,
+        limit: int = 100,
+        max_pages: int = 10,
+        stop_store_id: int = 0,
+        since_ms: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        return self._paginate_chat_history(
+            "/api/im/web/messages/history",
+            "chat_user_id",
+            chat_user_id,
+            max_store_id=max_store_id,
+            start_store_id=start_store_id,
+            limit=limit,
+            max_pages=max_pages,
+            stop_store_id=stop_store_id,
+            since_ms=since_ms,
+        )
+
+
+VaultClient = BoardClient
 
 
 _CONTENT_TYPE_EXT = {

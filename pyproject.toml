@@ -3,14 +3,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "xhs-boards"
-version = "0.4.0"
-description = "Standalone CLI and Agent Skill for organizing Xiaohongshu (小红书) collection albums, liked notes, and full offline archival (Markdown + images + Live Photos + HD videos) via native signed Web APIs."
+name = "xhs-vault"
+version = "0.5.0"
+description = "Standalone CLI and Agent Skill for Xiaohongshu (小红书) personal knowledge management: collection albums, likes curation, full offline archival (Markdown + images + Live Photos + HD videos), and strictly read-only group chat & DM digests via native signed Web APIs."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "0oSigma" }]
 requires-python = ">=3.10"
-keywords = ["xiaohongshu", "rednote", "cli", "agent-skill", "bookmarks", "albums", "likes"]
+keywords = ["xiaohongshu", "rednote", "cli", "agent-skill", "bookmarks", "albums", "likes", "archive", "chat"]
 dependencies = [
     "browser-cookie3>=0.20.0",
     "click>=8.1.0",
@@ -20,9 +20,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/0oSigma/xhs-boards"
-Repository = "https://github.com/0oSigma/xhs-boards"
-Issues = "https://github.com/0oSigma/xhs-boards/issues"
+Homepage = "https://github.com/0oSigma/xhs-vault"
+Repository = "https://github.com/0oSigma/xhs-vault"
+Issues = "https://github.com/0oSigma/xhs-vault/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -30,7 +30,8 @@ dev = [
 ]
 
 [project.scripts]
-xhs-boards = "xhs_boards.cli:cli"
+xhs-vault = "xhs_vault.cli:cli"
+xhs-boards = "xhs_vault.cli:cli"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/xhs_boards"]
+packages = ["src/xhs_vault"]

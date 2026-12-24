@@ -7,11 +7,20 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+uv.lock
 .DS_Store
 
-# Never commit personal Xiaohongshu snapshots, plans, checkpoints, or cookies
+# Never commit personal Xiaohongshu snapshots, plans, chat exports, checkpoints, or cookies
 *inventory*.json
 *plan*.json
+*chat_archive*/
+*xhs_archive*/
+*messages*.json
+*history*.json
 *.state.json
 cookies.json
+watermark.json
+.xhs-vault/
+.xhs-boards/
+.xhs-chat/
 .xiaohongshu-cli/

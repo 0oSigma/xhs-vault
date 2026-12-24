@@ -1,32 +1,38 @@
-# xhs-boards
+# xhs-vault
 
-小红书 **收藏夹/专辑 + 赞过整理 + 全量离线归档下载** 一体化 CLI & AI Agent Skill —— 完全独立、零浏览器自动化，通过小红书网页端原生带签名 API 完成全量/增量盘点、建/改/删专辑、跨专辑原子移动、高价值赞过转入专辑、一键撤销回滚，以及把笔记**完整正文、标签、全部高清图片、实况图（Live Photo）、高清 MP4 视频与精选评论**按专辑目录下载到本地（Obsidian / Notion / 本地 AI 知识库开箱即用）。
+小红书个人知识库一体化 CLI & AI Agent Skill —— **收藏夹/专辑管理 + 赞过淘金 + 全量离线归档下载 + 群聊/私信只读信息压缩**。100% 独立纯 Python、零浏览器自动化，通过小红书网页端原生签名 API 直接运行：专辑整理改动实时同步手机 App，离线归档开箱导入 Obsidian/本地 AI 知识库，群聊模块严格只读不发消息、不消红点。
 
-> A standalone CLI and Agent Skill for managing Xiaohongshu (小红书 / RedNote) collection albums, curating liked notes, and archiving full notes (Markdown + images + Live Photos + HD videos + optional comments) locally via native signed Web APIs.
+> **xhs-vault** (formerly `xhs-boards`): A standalone CLI and AI Agent Skill for Xiaohongshu (小红书 / RedNote) personal knowledge management — manage collection albums, curate liked notes, archive full notes locally (Markdown + images + Live Photos + HD videos + comments), and read/summarize/export group chats & DMs via native signed Web APIs.
 
 ---
 
 ## 核心特性
 
-- **100% 独立轻量**：不依赖 Playwright/浏览器内核，也不依赖其他第三方 CLI，仅依赖 `httpx`、`xhshow`、`browser-cookie3`、`click`、`pyyaml`。
-- **全平台无痛登录**：支持自动读取 Chrome / Arc / Edge / Firefox / Brave Cookie；同时支持 `--from-stdin`（`pbpaste | xhs-boards login --from-stdin`，不留命令历史）和 `--cookie-file`，完美兼容 **Safari 沙盒 / Windows 加密锁 / 远程 Linux**，并支持原始 `Cookie:` 字符串、JSON 字典与 Cookie-Editor 插件导出格式。
-- **原生签名 API 直写，实时同步手机 App**：
-  - `GET /api/sns/web/v1/board/user` · `/board/{id}` · `/board/note` — 专辑与专辑内笔记全量拉取
-  - `POST` / `PUT` / `DELETE /api/sns/web/v1/board` — 新建（默认私密、校验 12 字上限）、修改、删除专辑
-  - `POST /api/sns/web/v1/note/move` — 未归类收藏直接入专辑；传 `source_board_id` 实现**跨专辑原子移动**，无需“取消收藏再重藏”
-  - `GET /api/sns/web/v1/note/like/page` — 分页拉取「赞过」并交叉比对出**只赞未藏**的笔记
-  - `POST /api/sns/web/v1/feed` — `inspect` / `export` 读取完整正文、`#标签`、全部多图、实况图流与高清 MP4 视频流
-  - `GET /api/sns/web/v2/comment/page` — 可选归档高赞评论与作者置顶回复（`--with-comments`）
-  - `POST /api/sns/web/v1/note/collect` · `uncollect` · `like` · `dislike` — 支持赞过转入专辑、取消收藏/点赞与回滚恢复
-- **全量离线归档下载（`export`，防删帖 & 喂给知识库）**：
-  - 按现有小红书专辑结构自动镜像到本地目录，生成总目录 `INDEX.md` + 专辑 `INDEX.md`
-  - 每篇笔记落盘 `note.md`（YAML Frontmatter + 完整正文 + 本地相对路径图片/视频引用，**直接拖进 Obsidian 即可离线图文/视频阅读**）、`metadata.json`、全部原图、实况图动态视频与高清 MP4 视频
-  - 自动维护 `.export_index.json`，支持断点续传与增量跳过（已下载的 `note_id` 自动跳过、零重复请求），主 CDN 失败自动切 `backup_urls`
-- **周常增量模式（`--incremental`）**：本地自动记录最近 30 条笔记水位线与各专辑条数，后续定期整理只需 2–4 次请求即可快速拉出本周新增未归类收藏或新增赞过。
-- **工程级安全护栏 & 一键回滚（`rollback`）**：
-  - 同名专辑冲突保护（存在重名时强制使用 24 位 ID）
-  - `apply --dry-run` 预演校验 → `--delay` 随机间隔 → 逐条落盘 `.state.json` 支持 `--resume` 断点续跑 → `--verify` 回读校验
-  - `rollback <plan.json.state.json>` 按严格逆序安全撤销上次批量操作（跨专辑反向迁回、还原取消收藏/点赞、可选删除已清空的新建专辑）
+### 1. 收藏夹 / 专辑整理（实时同步手机 App）
+- 原生签名 API 直写：`GET /api/sns/web/v1/board/user` · `/board/{id}` · `/board/note`，`POST/PUT/DELETE /board`，`POST /note/move`（传 `source_board_id` 实现**跨专辑原子移动**，无需取消收藏再重藏）。
+- **周常增量模式（`--incremental`）**：本地记录最新 Top-30 水位线与各专辑条数，定期维护仅需 2–4 次请求。
+- **工程级安全护栏 & 一键回滚（`rollback`）**：重名专辑强制 24 位 ID、`apply --dry-run` 预演、`--delay` 随机节流、`.state.json` 逐条断点续传、`--verify` 读回校验，以及 `rollback` 严格 LIFO 逆序撤销。
+
+### 2. 赞过淘金（`likes` + `inspect`）
+- 分页拉取「赞过」并与现有专辑实时交叉去重，隔离出**只赞未藏**候选；
+- 对抽象/无标题笔记按需调用 `inspect` 读取完整正文和 `#标签`；
+- 确认后通过 `promote_likes` 一键「收藏 → 移入指定专辑」。
+
+### 3. 全量离线归档下载（`export`）
+- 按小红书专辑自动镜像目录，生成总目录 `INDEX.md` + 各专辑 `INDEX.md`；
+- 每篇笔记落盘 `note.md`（合法 YAML Frontmatter + 完整正文 + 本地相对路径图片/视频引用，**直接拖进 Obsidian 离线阅读**）与 `metadata.json`；
+- 完整下载**全部高清多图**、**实况图动态 `.mp4`**、**高清 `.mp4` 原视频**（兼容旧 `h264`/`h265` 与新 `EF4`–`EF7` 流，流式写入 + `.part` 原子落盘 + `backup_urls` 备链切换）及可选精选评论（`--with-comments`）；
+- `.export_index.json` 自动记录已归档笔记，支持增量跳过与断点续传。
+
+### 4. 群聊 & 私信只读信息压缩（`chat` · 严格只读）
+- **100% 严格只读承诺**：仅调用 `GET /api/im/web/*` 只读接口（群列表、群信息、群成员、群历史、私信列表、私信历史），**绝不发消息、绝不删消息、也绝不调用 `/messages/read`（不会消除你的手机未读红点）**；
+- 自动解析纯文本、分享的小红书笔记卡片（还原标准网页链接与标题）、商品卡片、表情/图片、撤回与系统通知；
+- 支持 `--incremental` 每会话增量水位线（每天/每周只拉新消息让 AI 总结重点）、`--since` 日期过滤、`--search` 关键词检索、`--notes-only` 一键打捞群内分享的小红书笔记，以及 `chat export` 导出按日期分节的 `transcript.md` + `shared_notes.md`。
+
+### 5. 100% 独立轻量 + 全平台无痛登录
+- 仅依赖 5 个直接轻量包（`httpx`、`xhshow`、`browser-cookie3`、`click`、`pyyaml`），零 Playwright / 浏览器内核；
+- 支持 Chrome / Arc / Edge / Firefox / Brave 自动提取 Cookie，同时支持 `--from-stdin`（`pbpaste | xhs-vault login --from-stdin`）和 `--cookie-file`，完美兼容 **Safari 沙盒 / Windows 加密锁 / 远程 Linux**，并自动兼容复用 `~/.xhs-boards/` 与 `~/.xiaohongshu-cli/` 已有登录态；
+- 安装 `xhs-vault` 时自动保留 **`xhs-boards` 兼容命令别名**，老用户平滑升级零破坏。
 
 ---
 
@@ -35,33 +41,32 @@
 依赖 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/)（或 `pipx`）：
 
 ```bash
-# 1. 安装 xhs-boards（完全独立，15 个轻量包秒装）
-uv tool install git+https://github.com/0oSigma/xhs-boards.git
-# 或者克隆后本地安装：
-# git clone https://github.com/0oSigma/xhs-boards.git && cd xhs-boards
-# uv tool install .
+# 1. 安装（同时提供 xhs-vault 与兼容别名 xhs-boards）
+uv tool install git+https://github.com/0oSigma/xhs-vault.git
+# 老用户从 xhs-boards 升级：
+# uv tool uninstall xhs-boards && uv tool install git+https://github.com/0oSigma/xhs-vault.git
 
 # 2. 登录（任选一种）
-xhs-boards login --cookie-source chrome             # 从本机 Chrome 自动读取
-pbpaste | xhs-boards login --from-stdin             # Safari / Windows / 远程主机兜底（复制 Cookie 后执行）
-xhs-boards login --cookie-file ./cookies_export.json # 导入 Cookie-Editor JSON 导出
+xhs-vault login --cookie-source chrome               # 从本机 Chrome 自动读取
+pbpaste | xhs-vault login --from-stdin               # Safari / Windows / 远程主机兜底
+xhs-vault login --cookie-file ./cookies_export.json  # 导入 Cookie-Editor JSON
 
-# 3. 确认状态
-xhs-boards status
+# 3. 确认登录状态
+xhs-vault status
 ```
 
-### 作为 AI Agent Skill 安装（Antigravity / Claude Code / Codex 等）
+### 作为 AI Agent Skill 安装（Antigravity / Claude Code / Codex / VS Code Copilot 等）
 
 ```bash
-mkdir -p ~/.agents/skills/xhs-boards
-cp SKILL.md ~/.agents/skills/xhs-boards/SKILL.md
+mkdir -p ~/.agents/skills/xhs-vault
+cp SKILL.md ~/.agents/skills/xhs-vault/SKILL.md
 ```
 
-安装后即可直接让 Agent 帮你：
+安装后即可直接说人话指挥 AI：
 - 「帮我全量盘点并整理小红书收藏夹」
-- 「增量检查一下我最近新收藏的笔记并归类」
-- 「帮我看看赞过的笔记里有哪些高价值干货值得转进专辑」
-- 「把我的『AI工具』专辑连正文、所有高清图片和视频全部下载备份到本地」
+- 「看看我最近赞过的有没有高价值干货，帮我转进专辑」
+- 「把『AI工具』专辑连正文、高清多图、实况图和视频全部下载备份到本地」
+- 「总结一下 XX 群最近 3 天的聊天重点，并把群里分享的小红书笔记全捞出来」
 - 「把刚才那批移动撤销回滚」
 
 ---
@@ -70,80 +75,56 @@ cp SKILL.md ~/.agents/skills/xhs-boards/SKILL.md
 
 ```bash
 # ─── 认证 ──────────────────────────────────────────────────
-xhs-boards login --cookie-source chrome
-pbpaste | xhs-boards login --from-stdin
-xhs-boards login --cookie-file ./cookies.json
-xhs-boards status
-xhs-boards logout
+xhs-vault login --cookie-source chrome
+pbpaste | xhs-vault login --from-stdin
+xhs-vault status
+xhs-vault logout
 
-# ─── 专辑浏览与管理 ────────────────────────────────────────
-xhs-boards list --json
-xhs-boards info 美食清单 --json
-xhs-boards notes 美食清单 --json
-xhs-boards create "AI工具" --private --desc "效率与Agent"
-xhs-boards update <board_id> --name "新名称" --public
-xhs-boards delete <board_id> --yes
+# ─── 专辑浏览、管理与盘点 ──────────────────────────────────
+xhs-vault list --json
+xhs-vault notes 美食清单 --json
+xhs-vault create "AI工具" --private --desc "效率与Agent"
+xhs-vault update <board_id> --name "新名称" --public
+xhs-vault delete <board_id> --yes
 
-# ─── 盘点收藏与赞过（支持 --incremental 增量） ────────────
-xhs-boards inventory --out /tmp/xhs_inventory.json --json
-xhs-boards inventory --incremental --out /tmp/xhs_inc.json --json
-
-xhs-boards likes --max-pages 30 --inventory /tmp/xhs_inventory.json --out /tmp/xhs_likes.json --json
-xhs-boards likes --incremental --out /tmp/xhs_likes_inc.json --json
-
-# 标题太抽象时，按需查看单篇笔记正文和标签
-xhs-boards inspect <note_id> --xsec-token <token> --json
+xhs-vault inventory --out /tmp/xhs_inventory.json --json
+xhs-vault inventory --incremental --out /tmp/xhs_inc.json --json
+xhs-vault likes --max-pages 20 --out /tmp/xhs_likes.json --json
+xhs-vault likes --incremental --out /tmp/xhs_likes_inc.json --json
+xhs-vault inspect <note_id> --xsec-token <token> --json
 
 # ─── 移动、批量执行与一键回滚 ──────────────────────────────
-xhs-boards move AI工具 <note_id_1> <note_id_2> --verify
-xhs-boards move <dst_board_id> <note_id> --from <src_board_id> --verify
-xhs-boards move AI工具 <liked_note_id> --collect-first --verify
+xhs-vault move AI工具 <note_id> --verify
+xhs-vault move <dst_board_id> <note_id> --from <src_board_id> --verify
+xhs-vault apply /tmp/plan.json --dry-run --json
+xhs-vault apply /tmp/plan.json --delay 2.5 --verify --json
+xhs-vault rollback /tmp/plan.json.state.json --dry-run --json
+xhs-vault rollback /tmp/plan.json.state.json --delay 2.0 --json
 
-# 批量执行方案（支持 create_boards / moves / promote_likes / unfavorites / unlikes）
-xhs-boards apply /tmp/plan.json --dry-run --json
-xhs-boards apply /tmp/plan.json --delay 2.5 --verify --json
-xhs-boards apply /tmp/plan.json --resume --delay 3.0 --verify --json
+# ─── 全量离线归档下载（Markdown + 全图 + 实况 + 高清视频） ──
+xhs-vault export --board 美食清单 --out ./xhs_archive --dry-run --json
+xhs-vault export --board 美食清单 --out ./xhs_archive --with-comments --delay 2.0 --json
+xhs-vault export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
 
-# 按逆序撤销上次批量执行（先 --dry-run 预览）
-xhs-boards rollback /tmp/plan.json.state.json --dry-run --json
-xhs-boards rollback /tmp/plan.json.state.json --delay 2.0 --json
-xhs-boards rollback /tmp/plan.json.state.json --delete-created-boards --delay 2.0 --json
-
-# ─── 全量离线归档下载（正文 Markdown + 全部图片/实况图 + 高清 MP4 视频） ──
-xhs-boards export --board 美食清单 --out ./xhs_archive --dry-run --json
-xhs-boards export --board 美食清单 --out ./xhs_archive --with-comments --delay 2.0 --json
-xhs-boards export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
-xhs-boards export --from-snapshot /tmp/xhs_inventory.json --out ./xhs_archive --json
-xhs-boards export --likes --max-pages 5 --out ./xhs_archive --no-video --json
-xhs-boards export --note <note_id> --out ./xhs_archive --with-comments --json
-```
-
-### 离线归档目录结构示例
-
-```text
-xhs_archive/
-├── INDEX.md                              # 总索引（按专辑汇总篇数、媒体数与体积）
-├── .export_index.json                    # 增量与断点续传状态（重跑自动跳过已归档笔记）
-├── 美食清单/
-│   ├── INDEX.md                          # 专辑内全部笔记目录
-│   └── 2026-12-10_笔记标题_<note_id>/
-│       ├── note.md                       # YAML Frontmatter + 正文 + 本地图片/视频/评论
-│       ├── metadata.json                 # 结构化元数据与媒体详情
-│       ├── images/
-│       │   ├── 01.webp                   # 按 Content-Type 自动匹配 .jpg/.webp/.png
-│       │   └── 01_live.mp4               # 实况图动态视频（--no-live-photo 可跳过）
-│       └── video.mp4                     # 高清原视频（--no-video 可跳过）
-└── _未归类/
+# ─── 群聊 & 私信只读检索与导出（不发消息、不消红点） ────────
+xhs-vault chat groups --json
+xhs-vault chat groups --search "学习" --json
+xhs-vault chat dms --limit 20 --json
+xhs-vault chat history <group_id_or_name> --limit 100 --json
+xhs-vault chat history <group_id_or_name> --since 2026-12-20 --notes-only --json
+xhs-vault chat history <group_id_or_name> --incremental --json
+xhs-vault chat history <dm_id_or_nickname> --dm --limit 50 --json
+xhs-vault chat export <group_id_or_name> --out ./xhs_chat_archive --limit 300 --json
 ```
 
 ---
 
 ## 安全与免责声明
 
-- 所有 Cookie 与水位线仅保存在本机 `~/.xhs-boards/`（权限 `0600`），不会上传到任何第三方服务器。
-- 请勿并发调用接口；大批量整理或离线导出建议分批执行（例如 `export --limit 50 --delay 3.0`）并保持 `--delay >= 2.0`，日常维护优先使用 `--incremental`。遇平台安全验证（`verification_required`）工具会自动保存进度并停机，请在浏览器通过验证后稍作间隔再用 `--resume`（或重跑 `export`）续跑，切勿强行重试。
-- 离线导出的图文、实况与视频内容**仅供个人备份与离线阅读**，请尊重原作者版权，**严禁用于二次搬运、公开再分发或任何商业用途**。
-- 本项目为非官方开源工具，与小红书官方无关，仅用于个人合规整理与备份自己的收藏与点赞记录，请自觉遵守平台服务条款。
+- 所有 Cookie 与水位线仅保存在本机 `~/.xhs-vault/`（权限 `0600`），绝不上传到任何第三方服务器。
+- 请勿并发调用 API；批量整理/导出请保持 `--delay >= 2.0`。遇平台安全验证（`verification_required`）工具会自动保存断点并停机，浏览器通过验证后重跑即可续传。
+- `chat` 子命令组仅使用只读 `GET` 接口，不包含任何发消息/改已读逻辑，请勿自行魔改用于批量私信群发。
+- 本项目为非官方开源工具，与小红书官方无关，仅用于个人合规整理和备份自己的收藏、点赞与聊天记录。
 
 ## License
 
