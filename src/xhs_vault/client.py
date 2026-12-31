@@ -162,12 +162,20 @@ class BoardClient:
                         self.cookies[name] = value
                 self._last_request_time = time.time()
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep((2**attempt) + random.uniform(0, 1))
+                    self._request_delay = min(
+                        15.0,
+                        max(self._request_delay, self._base_request_delay, 1.0) * 1.5,
+                    )
+                    time.sleep((2**attempt) + random.uniform(0.5, 1.5))
                     continue
                 return resp
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc
-                time.sleep((2**attempt) + random.uniform(0, 1))
+                self._request_delay = min(
+                    15.0,
+                    max(self._request_delay, self._base_request_delay, 1.0) * 1.35,
+                )
+                time.sleep((2**attempt) + random.uniform(0.5, 1.5))
 
         if last_exc:
             raise XhsApiError(f"Request failed after {self._max_retries} retries: {last_exc}") from last_exc

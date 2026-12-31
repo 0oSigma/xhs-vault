@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xhs-vault"
-version = "0.5.0"
+version = "0.6.0"
 description = "Standalone CLI and Agent Skill for Xiaohongshu (小红书) personal knowledge management: collection albums, likes curation, full offline archival (Markdown + images + Live Photos + HD videos), and strictly read-only group chat & DM digests via native signed Web APIs."
 readme = "README.md"
 license = "MIT"

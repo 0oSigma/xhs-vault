@@ -1,4 +1,4 @@
-"""Offline unit tests for xhs-vault v0.5.0 (zero network calls)."""
+"""Offline unit tests for xhs-vault v0.6.0 (zero network calls)."""
 
 from __future__ import annotations
 
@@ -42,9 +42,15 @@ from xhs_vault.cookies import (
     save_watermark,
 )
 from xhs_vault.exporter import (
+    DEFAULT_DAILY_FEED_BUDGET,
+    DEFAULT_SAFE_EXPORT_LIMIT,
     export_note,
+    export_note_index_only,
     extract_note_media,
+    get_daily_feed_count,
+    increment_daily_feed_count,
     is_note_exported,
+    is_note_index_only,
     load_export_index,
     normalize_comments,
     rebuild_indexes,
@@ -688,3 +694,155 @@ def test_chat_group_dm_normalization_and_signing():
     assert parse_since_to_ms("2026-12-01") > 0
     headers = sign_request("GET", "/api/im/web/chats/group", {"a1": "test_a1_1234567890abcdef"}, params={"limit": 10})
     assert "x-s" in headers and "x-t" in headers
+
+
+def test_normalize_note_extracts_cover_url():
+    raw = {
+        "note_id": "222222222222222222222222",
+        "display_title": "带封面测试",
+        "type": "normal",
+        "cover": {
+            "url_pre": "https://cdn.example/prv.webp",
+            "info_list": [
+                {"image_scene": "WB_PRV", "url": "https://cdn.example/prv2.webp"},
+                {"image_scene": "WB_DFT", "url": "https://cdn.example/dft.webp"},
+            ],
+        },
+    }
+    n = _normalize_note(raw)
+    assert n["cover_url"] == "https://cdn.example/dft.webp"
+
+
+def test_index_only_export_and_automatic_upgrade_to_full(tmp_path: Path):
+    detail_calls = 0
+
+    class FakeUpgradeClient(BoardClient):
+        def __init__(self) -> None:
+            pass
+
+        def get_note_detail(self, note_id: str, *, xsec_token: str = "", xsec_source: str = "pc_board") -> dict[str, Any]:
+            nonlocal detail_calls
+            detail_calls += 1
+            return {
+                "items": [
+                    {
+                        "id": note_id,
+                        "note_card": {
+                            "note_id": note_id,
+                            "title": "升级测试",
+                            "desc": "完整正文内容",
+                            "type": "normal",
+                            "time": 1766000000000,
+                            "tag_list": [{"name": "效率"}],
+                            "user": {"nickname": "作者", "user_id": "u1"},
+                            "interact_info": {"liked_count": "10", "collected_count": "5", "comment_count": "0"},
+                            "image_list": [{"url_default": "https://cdn.example/full.webp"}],
+                        },
+                    }
+                ]
+            }
+
+        def download_media(self, urls: list[str], dest_base: Path, *, fallback_ext: str = ".bin", timeout: float = 120.0) -> tuple[Path, int]:
+            dest_base.parent.mkdir(parents=True, exist_ok=True)
+            p = dest_base.with_suffix(".webp")
+            p.write_bytes(b"img-bytes")
+            return p, 9
+
+    client = FakeUpgradeClient()
+    nid = "000000000000000000000001"
+    stub_rec = export_note_index_only(
+        client,
+        note_id=nid,
+        out_dir=tmp_path,
+        album_name="学习资料",
+        fallback_note={"note_id": nid, "title": "升级测试", "author": "作者", "cover_url": "https://cdn.example/cover.webp"},
+    )
+    assert detail_calls == 0  # Zero /feed API calls!
+    assert stub_rec["index_only"] is True
+    assert stub_rec["images_count"] == 1
+    old_dir = tmp_path / stub_rec["dir"]
+    assert old_dir.is_dir()
+
+    idx = load_export_index(tmp_path)
+    idx["notes"][nid] = stub_rec
+    save_export_index(tmp_path, idx)
+    reloaded = load_export_index(tmp_path)
+    # Skipped in --index-only mode, but NOT skipped in full mode (ready for upgrade!)
+    assert is_note_exported(tmp_path, reloaded, nid, allow_index_only=True) is True
+    assert is_note_exported(tmp_path, reloaded, nid, allow_index_only=False) is False
+    assert is_note_index_only(tmp_path, reloaded, nid) is True
+
+    full_rec = export_note(
+        client,
+        note_id=nid,
+        out_dir=tmp_path,
+        album_name="学习资料",
+        previous_record=stub_rec,
+    )
+    assert detail_calls == 1
+    assert full_rec["index_only"] is False
+    assert (tmp_path / full_rec["note_md"]).is_file()
+    # Old undated_* stub directory cleanly replaced by dated full directory
+    assert not old_dir.exists()
+
+
+def test_daily_feed_budget_and_cli_dry_run_guardrails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from click.testing import CliRunner
+    from xhs_vault import cli as cli_mod
+
+    # Build a synthetic 100-note inventory snapshot
+    note_ids = [f"{i:024x}" for i in range(1, 101)]
+    snap_path = tmp_path / "snap.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "boards": [{"id": "111111111111111111111111", "name": "干货", "note_ids": note_ids}],
+                "favorites": [{"note_id": nid, "title": f"笔记{i}"} for i, nid in enumerate(note_ids, 1)],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    archive_dir = tmp_path / "archive"
+
+    class DummyClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    monkeypatch.setattr(cli_mod, "_open_client", lambda delay=1.1: DummyClient())
+    runner = CliRunner()
+
+    # 1. Default full export caps at DEFAULT_SAFE_EXPORT_LIMIT (40)
+    r1 = runner.invoke(cli_mod.cli, ["export", "--from-snapshot", str(snap_path), "--out", str(archive_dir), "--dry-run", "--json"])
+    assert r1.exit_code == 0, r1.output
+    d1 = json.loads(r1.output)["data"]
+    assert d1["mode"] == "full"
+    assert d1["to_export"] == DEFAULT_SAFE_EXPORT_LIMIT
+    assert d1["remaining_after_this_run"] == 100 - DEFAULT_SAFE_EXPORT_LIMIT
+    assert d1["daily_budget"] == DEFAULT_DAILY_FEED_BUDGET
+    assert d1["stopped_by_daily_budget"] is False
+
+    # 2. Simulate 70 feed requests already used today -> daily budget (80) caps run at 10!
+    idx = load_export_index(archive_dir)
+    assert get_daily_feed_count(idx) == 0
+    assert increment_daily_feed_count(idx, 70) == 70
+    save_export_index(archive_dir, idx)
+
+    r2 = runner.invoke(cli_mod.cli, ["export", "--from-snapshot", str(snap_path), "--out", str(archive_dir), "--dry-run", "--json"])
+    assert r2.exit_code == 0, r2.output
+    d2 = json.loads(r2.output)["data"]
+    assert d2["daily_used_today"] == 70
+    assert d2["to_export"] == 10
+    assert d2["stopped_by_daily_budget"] is True
+
+    # 3. --index-only makes 0 /feed requests -> allows all 100 notes regardless of daily feed budget
+    r3 = runner.invoke(cli_mod.cli, ["export", "--from-snapshot", str(snap_path), "--out", str(archive_dir), "--index-only", "--dry-run", "--json"])
+    assert r3.exit_code == 0, r3.output
+    d3 = json.loads(r3.output)["data"]
+    assert d3["mode"] == "index_only"
+    assert d3["to_export"] == 100
+    assert d3["daily_budget"] == 0
+    assert d3["stopped_by_daily_budget"] is False

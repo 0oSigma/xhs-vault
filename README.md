@@ -18,11 +18,15 @@
 - 对抽象/无标题笔记按需调用 `inspect` 读取完整正文和 `#标签`；
 - 确认后通过 `promote_likes` 一键「收藏 → 移入指定专辑」。
 
-### 3. 全量离线归档下载（`export`）
+### 3. 全量离线归档下载（`export` · 内置四层防风控护栏）
 - 按小红书专辑自动镜像目录，生成总目录 `INDEX.md` + 各专辑 `INDEX.md`；
 - 每篇笔记落盘 `note.md`（合法 YAML Frontmatter + 完整正文 + 本地相对路径图片/视频引用，**直接拖进 Obsidian 离线阅读**）与 `metadata.json`；
 - 完整下载**全部高清多图**、**实况图动态 `.mp4`**、**高清 `.mp4` 原视频**（兼容旧 `h264`/`h265` 与新 `EF4`–`EF7` 流，流式写入 + `.part` 原子落盘 + `backup_urls` 备链切换）及可选精选评论（`--with-comments`）；
-- `.export_index.json` 自动记录已归档笔记，支持增量跳过与断点续传。
+- **四层防风控机制（告别“一次狂下千篇弹验证”）**：
+  - **两阶段零风险建库（`--index-only`）**：**0 次 `/feed` 详情接口请求**，几十秒直接把上千篇收藏的标题、作者、原帖链接和 CDN 封面按专辑目录落盘，后续再对核心专辑自动升级补抓完整正文与视频；
+  - **默认安全批上限 + 每日软预算**：完整导出默认每次最多 **40 篇**（`--limit 40`）、每日累计详情请求上限 **80 篇**（`--daily-budget 80`，持久化在 `.export_index.json`），防手滑一次刷爆；
+  - **拟人化随机节流 + 阶段性歇息**：默认随机抖动 `3.5s`（实际约 3.2～5.8 秒），每导 15 篇自动随机停顿 20～40 秒（`--break-every 15 --break-seconds 25`），遇 `429`/超时自动自适应拉长间隔；
+  - **细水长流自动续传**：`.export_index.json` 自动记录每篇进度，每天重跑同一条命令秒跳过已下载笔记，几天即可无感安全备完全部专辑。
 
 ### 4. 群聊 & 私信只读信息压缩（`chat` · 严格只读）
 - **100% 严格只读承诺**：仅调用 `GET /api/im/web/*` 只读接口（群列表、群信息、群成员、群历史、私信列表、私信历史），**绝不发消息、绝不删消息、也绝不调用 `/messages/read`（不会消除你的手机未读红点）**；
@@ -101,10 +105,14 @@ xhs-vault apply /tmp/plan.json --delay 2.5 --verify --json
 xhs-vault rollback /tmp/plan.json.state.json --dry-run --json
 xhs-vault rollback /tmp/plan.json.state.json --delay 2.0 --json
 
-# ─── 全量离线归档下载（Markdown + 全图 + 实况 + 高清视频） ──
+# ─── 全量离线归档下载（默认安全配额：单批 40 篇 / 每日预算 80 篇 / 拟人节流） ──
+# 推荐两阶段法 Step 1：零 /feed 请求，瞬间把全量专辑落盘为本地目录 + CDN 封面
+xhs-vault export --all-boards --index-only --out ./xhs_archive --json
+# 推荐两阶段法 Step 2：对核心专辑每天细水长流安全升级补抓完整正文、多图、实况与视频
 xhs-vault export --board 美食清单 --out ./xhs_archive --dry-run --json
-xhs-vault export --board 美食清单 --out ./xhs_archive --with-comments --delay 2.0 --json
-xhs-vault export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
+xhs-vault export --board 美食清单 --out ./xhs_archive --with-comments --json
+# 自定义单批上限、每日预算与长歇息节奏
+xhs-vault export --all-boards --out ./xhs_archive --limit 30 --daily-budget 60 --delay 4.0 --break-every 15 --json
 
 # ─── 群聊 & 私信只读检索与导出（不发消息、不消红点） ────────
 xhs-vault chat groups --json

@@ -45,11 +45,20 @@ from .exceptions import (
     XhsApiError,
 )
 from .exporter import (
+    DEFAULT_BREAK_EVERY,
+    DEFAULT_BREAK_SECONDS,
+    DEFAULT_DAILY_FEED_BUDGET,
+    DEFAULT_EXPORT_DELAY,
+    DEFAULT_SAFE_EXPORT_LIMIT,
     LIKES_DIR,
     SINGLE_NOTES_DIR,
     UNCATEGORIZED_DIR,
     export_note,
+    export_note_index_only,
+    get_daily_feed_count,
+    increment_daily_feed_count,
     is_note_exported,
+    is_note_index_only,
     load_export_index,
     rebuild_indexes,
     save_export_index,
@@ -95,6 +104,18 @@ def _normalize_board(b: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_cover_url(n: dict[str, Any]) -> str:
+    cover = n.get("cover")
+    if isinstance(cover, dict):
+        for info in cover.get("info_list") or []:
+            if isinstance(info, dict) and info.get("image_scene") == "WB_DFT" and info.get("url"):
+                return str(info["url"])
+        for key in ("url_default", "url", "url_pre"):
+            if cover.get(key):
+                return str(cover[key])
+    return ""
+
+
 def _normalize_note(n: dict[str, Any], *, xsec_source: str = "pc_collect") -> dict[str, Any]:
     nid = str(n.get("note_id") or n.get("id") or "")
     user = n.get("user") or {}
@@ -110,6 +131,8 @@ def _normalize_note(n: dict[str, Any], *, xsec_source: str = "pc_collect") -> di
         "author": str(user.get("nickname") or user.get("nick_name") or "").strip(),
         "author_id": str(user.get("user_id") or user.get("userid") or "").strip(),
         "likes": str(interact.get("liked_count") or ""),
+        "cover_url": _extract_cover_url(n),
+        "publish_time_ms": n.get("time") or 0,
         "xsec_token": xsec_token,
         "url": url,
     }
@@ -186,6 +209,22 @@ def _sleep_paced(base_delay: float) -> None:
     if base_delay <= 0:
         return
     time.sleep(base_delay + random.uniform(0.2, 0.8))
+
+
+def _sleep_human_paced(base_delay: float) -> None:
+    """Human-like jittered delay (~0.9x..1.65x of base_delay) to avoid robotic intervals."""
+    if base_delay <= 0:
+        return
+    time.sleep(base_delay * random.uniform(0.9, 1.65))
+
+
+def _sleep_micro_break(base_seconds: float) -> float:
+    """Human-like periodic reading break (~0.8x..1.6x of base_seconds)."""
+    if base_seconds <= 0:
+        return 0.0
+    duration = base_seconds * random.uniform(0.8, 1.6)
+    time.sleep(duration)
+    return duration
 
 
 def _error_code(exc: Exception) -> str:
@@ -1675,9 +1714,47 @@ def _collect_candidates_from_snapshot(
 @click.option("--no-video", is_flag=True, default=False, help="Skip downloading MP4 video files.")
 @click.option("--no-live-photo", is_flag=True, default=False, help="Skip downloading Live Photo video clips.")
 @click.option("--max-pages", default=10, show_default=True, type=int, help="Max pages when fetching --likes or --include-uncategorized.")
-@click.option("--limit", default=0, show_default=True, type=int, help="Export at most N pending notes (0 = unlimited).")
+@click.option(
+    "--index-only",
+    is_flag=True,
+    default=False,
+    help="Zero-/feed-API fast archive: build local Markdown catalog + CDN cover images without hitting note detail APIs.",
+)
+@click.option(
+    "--limit",
+    default=None,
+    type=int,
+    help=f"Max pending notes per run (default: {DEFAULT_SAFE_EXPORT_LIMIT} for full export; 0/unlimited for --index-only).",
+)
+@click.option(
+    "--daily-budget",
+    default=DEFAULT_DAILY_FEED_BUDGET,
+    show_default=True,
+    type=int,
+    help="Soft daily /feed detail request cap persisted in .export_index.json (0 = unlimited).",
+)
 @click.option("--force", is_flag=True, default=False, help="Re-download notes even if already archived in .export_index.json.")
-@click.option("--delay", default=2.0, show_default=True, type=float, help="Base delay (seconds) between note detail requests.")
+@click.option(
+    "--delay",
+    default=DEFAULT_EXPORT_DELAY,
+    show_default=True,
+    type=float,
+    help="Base human-jittered delay (seconds) between full /feed detail requests.",
+)
+@click.option(
+    "--break-every",
+    default=DEFAULT_BREAK_EVERY,
+    show_default=True,
+    type=int,
+    help="Pause for a longer human-like break every N full notes (0 = disable).",
+)
+@click.option(
+    "--break-seconds",
+    default=DEFAULT_BREAK_SECONDS,
+    show_default=True,
+    type=float,
+    help="Base duration (seconds, randomized 0.8x..1.6x) of each periodic micro-break.",
+)
 @click.option("--dry-run", is_flag=True, default=False, help="Preview how many notes will be exported without downloading.")
 @click.option("--json", "as_json", is_flag=True)
 @click.option("--yaml", "as_yaml", is_flag=True)
@@ -1696,9 +1773,13 @@ def cmd_export(
     no_video: bool,
     no_live_photo: bool,
     max_pages: int,
-    limit: int,
+    index_only: bool,
+    limit: int | None,
+    daily_budget: int,
     force: bool,
     delay: float,
+    break_every: int,
+    break_seconds: float,
     dry_run: bool,
     as_json: bool,
     as_yaml: bool,
@@ -1750,7 +1831,9 @@ def cmd_export(
             )
 
         need_remote_discovery = (not snapshot_file and (bool(board_refs) or all_boards)) or from_likes
-        with _open_client(delay=1.1) as client:
+        need_auth = need_remote_discovery or (not dry_run and not index_only)
+        client_ctx = _open_client(delay=1.1) if need_auth else BoardClient({}, request_delay=0.0)
+        with client_ctx as client:
             if need_remote_discovery:
                 uid = client.get_self_user_id()
                 if (not snapshot_file) and (board_refs or all_boards):
@@ -1809,10 +1892,42 @@ def cmd_export(
                             }
                         )
 
-            already_done = [c for c in candidates if (not force and is_note_exported(out_path, index, c["note_id"]))]
-            pending = [c for c in candidates if (force or not is_note_exported(out_path, index, c["note_id"]))]
-            if limit > 0:
-                pending = pending[:limit]
+            already_done = [
+                c
+                for c in candidates
+                if (not force and is_note_exported(out_path, index, c["note_id"], allow_index_only=index_only))
+            ]
+            all_pending = [
+                c
+                for c in candidates
+                if (force or not is_note_exported(out_path, index, c["note_id"], allow_index_only=index_only))
+            ]
+            upgradeable = [
+                c for c in all_pending if (not index_only and is_note_index_only(out_path, index, c["note_id"]))
+            ]
+
+            effective_limit = (0 if index_only else DEFAULT_SAFE_EXPORT_LIMIT) if limit is None else int(limit)
+            daily_used_before = get_daily_feed_count(index)
+            stopped_by_daily_budget = False
+
+            pending = list(all_pending)
+            if effective_limit > 0:
+                pending = pending[:effective_limit]
+
+            if not index_only and daily_budget > 0:
+                remaining_today = max(0, daily_budget - daily_used_before)
+                if len(pending) > remaining_today:
+                    pending = pending[:remaining_today]
+                    stopped_by_daily_budget = True
+                elif len(all_pending) > 0 and remaining_today == 0:
+                    stopped_by_daily_budget = True
+
+            remaining_after_run = max(0, len(all_pending) - len(pending))
+            est_breaks = (len(pending) // break_every) if (not index_only and break_every > 0 and len(pending) > break_every) else 0
+            est_seconds = (
+                len(pending) * (0.4 if index_only else (max(0.0, delay) * 1.25 + 1.5))
+                + est_breaks * max(0.0, break_seconds) * 1.2
+            )
 
             if dry_run:
                 _emit(
@@ -1822,15 +1937,28 @@ def cmd_export(
                         "data": {
                             "dry_run": True,
                             "out_dir": str(out_path),
+                            "mode": "index_only" if index_only else "full",
                             "total_candidates": len(candidates),
                             "already_exported": len(already_done),
+                            "upgradeable_from_index_only": len(upgradeable),
+                            "pending_total": len(all_pending),
                             "to_export": len(pending),
+                            "remaining_after_this_run": remaining_after_run,
+                            "daily_budget": 0 if index_only else daily_budget,
+                            "daily_used_today": daily_used_before,
+                            "stopped_by_daily_budget": stopped_by_daily_budget,
+                            "estimated_minutes": round(est_seconds / 60.0, 1),
                             "by_album": dict(Counter(c["album"] for c in pending)),
                             "options": {
+                                "index_only": index_only,
+                                "effective_limit": effective_limit,
+                                "delay": delay,
+                                "break_every": 0 if index_only else break_every,
+                                "break_seconds": 0 if index_only else break_seconds,
                                 "download_images": not no_media,
-                                "download_video": not (no_media or no_video),
-                                "download_live_photo": not (no_media or no_live_photo),
-                                "with_comments": with_comments,
+                                "download_video": False if index_only else (not (no_media or no_video)),
+                                "download_live_photo": False if index_only else (not (no_media or no_live_photo)),
+                                "with_comments": False if index_only else with_comments,
                                 "force": force,
                             },
                         },
@@ -1843,27 +1971,46 @@ def cmd_export(
             exported_records: list[dict[str, Any]] = []
             failed: list[dict[str, Any]] = []
             total_bytes = 0
+            micro_breaks_taken = 0
 
             for idx, item in enumerate(pending):
-                if idx > 0:
-                    _sleep_paced(delay)
+                if idx > 0 and not index_only:
+                    if break_every > 0 and idx % break_every == 0:
+                        _sleep_micro_break(break_seconds)
+                        micro_breaks_taken += 1
+                    else:
+                        _sleep_human_paced(delay)
                 nid = item["note_id"]
                 try:
-                    rec = export_note(
-                        client,
-                        note_id=nid,
-                        out_dir=out_path,
-                        album_name=item["album"],
-                        all_album_names=item["all_albums"],
-                        xsec_token=item.get("xsec_token", ""),
-                        xsec_source=item.get("xsec_source", "pc_board"),
-                        fallback_note=item.get("fallback_note"),
-                        download_images=not no_media,
-                        download_video=not (no_media or no_video),
-                        download_live_photo=not (no_media or no_live_photo),
-                        with_comments=with_comments,
-                        comment_pages=comment_pages,
-                    )
+                    if index_only:
+                        rec = export_note_index_only(
+                            client,
+                            note_id=nid,
+                            out_dir=out_path,
+                            album_name=item["album"],
+                            all_album_names=item["all_albums"],
+                            fallback_note=item.get("fallback_note"),
+                            download_cover=not no_media,
+                        )
+                    else:
+                        prev_rec = (index.get("notes") or {}).get(nid)
+                        rec = export_note(
+                            client,
+                            note_id=nid,
+                            out_dir=out_path,
+                            album_name=item["album"],
+                            all_album_names=item["all_albums"],
+                            xsec_token=item.get("xsec_token", ""),
+                            xsec_source=item.get("xsec_source", "pc_board"),
+                            fallback_note=item.get("fallback_note"),
+                            download_images=not no_media,
+                            download_video=not (no_media or no_video),
+                            download_live_photo=not (no_media or no_live_photo),
+                            with_comments=with_comments,
+                            comment_pages=comment_pages,
+                            previous_record=prev_rec if isinstance(prev_rec, dict) else None,
+                        )
+                        increment_daily_feed_count(index, 1)
                     index["notes"][nid] = rec
                     save_export_index(out_path, index)
                     exported_records.append(rec)
@@ -1879,11 +2026,16 @@ def cmd_export(
                         as_yaml=as_yaml,
                     )
                 except Exception as exc:
+                    if not index_only:
+                        increment_daily_feed_count(index, 1)
+                        save_export_index(out_path, index)
                     failed.append({"note_id": nid, "album": item["album"], "code": _error_code(exc), "error": str(exc)})
 
             if exported_records or (out_path / "INDEX.md").exists() or index["notes"]:
                 rebuild_indexes(out_path, index)
 
+        daily_used_after = get_daily_feed_count(index)
+        daily_remaining_after = max(0, daily_budget - daily_used_after) if daily_budget > 0 else None
         _emit(
             {
                 "ok": len(failed) == 0,
@@ -1891,9 +2043,16 @@ def cmd_export(
                 "data": {
                     "out_dir": str(out_path),
                     "index_md": str(out_path / "INDEX.md"),
+                    "mode": "index_only" if index_only else "full",
                     "total_candidates": len(candidates),
                     "skipped_already_exported": len(already_done),
                     "exported_count": len(exported_records),
+                    "remaining_pending_after_run": max(0, len(all_pending) - len(exported_records)),
+                    "daily_budget": 0 if index_only else daily_budget,
+                    "daily_used_today": daily_used_after,
+                    "daily_remaining_today": None if index_only else daily_remaining_after,
+                    "stopped_by_daily_budget": stopped_by_daily_budget,
+                    "micro_breaks_taken": micro_breaks_taken,
                     "images_downloaded": sum(int(r["images_count"]) for r in exported_records),
                     "live_photos_downloaded": sum(int(r["live_photos_count"]) for r in exported_records),
                     "videos_downloaded": sum(1 for r in exported_records if r["has_video"]),
@@ -1909,6 +2068,7 @@ def cmd_export(
                                 "album",
                                 "title",
                                 "note_md",
+                                "index_only",
                                 "images_count",
                                 "live_photos_count",
                                 "has_video",

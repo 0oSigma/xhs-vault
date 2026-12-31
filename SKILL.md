@@ -83,19 +83,25 @@ Xiaohongshu App has no "like folders". Mining likes finds high-value `liked_only
 
 ---
 
-## Workflow C: Full Offline Archival (全量离线归档：正文 + 多图 + 实况 + 视频 + 评论)
+## Workflow C: Full Offline Archival (全量离线归档 · 内置四层防风控护栏)
 
 Use `xhs-vault export` when the user wants a permanent local backup (Obsidian / Notion / local AI knowledge base / anti-deletion archive).
 
-1. **Always `--dry-run` first** to confirm scope and count.
-2. **Run with safe pacing (`--delay >= 2.0`)**:
-   ```bash
-   xhs-vault export --board "美食清单" --out ./xhs_archive --dry-run --json
-   xhs-vault export --board "美食清单" --out ./xhs_archive --with-comments --delay 2.0 --json
-   xhs-vault export --all-boards --include-uncategorized --out ./xhs_archive --delay 2.0 --json
-   xhs-vault export --from-snapshot /tmp/xhs_inventory.json --out ./xhs_archive --delay 2.0 --json
-   ```
-3. **Incremental resume**: Each note updates `<out>/.export_index.json` and rebuilds `<out>/INDEX.md` + `<out>/<album>/INDEX.md`. Re-running the same command skips already-archived notes automatically (pass `--force` to overwrite).
+> **Built-in Anti-Detection Guardrails**: Full `export` defaults to `--limit 40`, `--daily-budget 80` (persisted in `<out>/.export_index.json`), human-jittered `--delay 3.5` (~3.2–5.8s), and periodic reading breaks (`--break-every 15 --break-seconds 25`). Never bypass these to hammer hundreds of `/feed` requests in one burst!
+
+1. **Always `--dry-run` first** to inspect `total_candidates`, `upgradeable_from_index_only`, `daily_used_today`, `to_export`, `remaining_after_this_run`, and `estimated_minutes`.
+2. **Recommended Two-Stage Backup for Large Collections (100+ notes)**:
+   - **Stage 1 (`--index-only`, 0 `/feed` calls!)**: Instantly archive all album directories, titles, links, and CDN cover images with zero note-detail API risk:
+     ```bash
+     xhs-vault export --all-boards --index-only --out ./xhs_archive --json
+     ```
+   - **Stage 2 (Safe Drip-Feed Full Export)**: Upgrade priority albums (or drip-feed `--all-boards` over several days) into full Markdown + all images + Live Photos + HD MP4 videos:
+     ```bash
+     xhs-vault export --board "美食清单" --out ./xhs_archive --dry-run --json
+     xhs-vault export --board "美食清单" --out ./xhs_archive --with-comments --json
+     xhs-vault export --from-snapshot /tmp/xhs_inventory.json --out ./xhs_archive --limit 30 --daily-budget 60 --json
+     ```
+3. **Automatic upgrade & incremental resume**: Re-running the same command skips already-completed notes automatically and upgrades any previous `--index-only` stubs into full archives (cleaning up superseded `undated_*` folders). If paused by `verification_required` or daily budget, simply re-run later to resume seamlessly.
 
 ---
 
@@ -137,7 +143,7 @@ Use `xhs-vault chat` when the user wants to catch up on noisy group chats withou
 | `xhs-vault inspect <note_id>` | Read note full `desc`, `tags`, and like/collect status | `xhs-vault inspect <nid> --xsec-token <tok> --json` |
 | `xhs-vault create` / `update` / `delete` | Manage albums (max 12 chars, private by default) | `xhs-vault create "AI工具" --private` |
 | `xhs-vault move` / `apply` / `rollback` | Move notes, run checkpointed plans, or undo in LIFO order | `xhs-vault rollback plan.state.json --dry-run` |
-| `xhs-vault export` | Offline backup: Markdown, images, Live Photos, HD MP4, comments | `xhs-vault export --board 美食清单 --out ./archive` |
+| `xhs-vault export` | Safe offline backup (`--index-only`, `--limit 40`, `--daily-budget 80`, `--break-every 15`) | `xhs-vault export --board 美食清单 --out ./archive` |
 | `xhs-vault chat groups` / `dms` | List group chats or 1-to-1 DM conversations (read-only) | `xhs-vault chat groups --search "AI" --json` |
 | `xhs-vault chat history <ref>` | Read/search/mine notes in group or `--dm` (`--incremental`) | `xhs-vault chat history <gid> --incremental --json` |
 | `xhs-vault chat export <ref>` | Export `transcript.md`, `messages.json`, `shared_notes.md` | `xhs-vault chat export <gid> --out ./chat_archive` |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import shutil
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -20,6 +21,13 @@ EXPORT_INDEX_FILENAME = ".export_index.json"
 UNCATEGORIZED_DIR = "_未归类"
 LIKES_DIR = "_赞过"
 SINGLE_NOTES_DIR = "_单篇导出"
+
+# Anti-detection safe export defaults (v0.6.0)
+DEFAULT_SAFE_EXPORT_LIMIT = 40
+DEFAULT_DAILY_FEED_BUDGET = 80
+DEFAULT_EXPORT_DELAY = 3.5
+DEFAULT_BREAK_EVERY = 15
+DEFAULT_BREAK_SECONDS = 25.0
 
 _UNSAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WS_RE = re.compile(r"\s+")
@@ -283,10 +291,11 @@ def render_note_markdown(
     video_file: str | None,
     comments: list[dict[str, Any]] | None = None,
     exported_at: str = "",
+    index_only: bool = False,
 ) -> str:
     """Render an Obsidian/Markdown-friendly note.md with YAML frontmatter and local relative media links."""
     title = meta.get("title") or "(无标题)"
-    frontmatter = {
+    frontmatter: dict[str, Any] = {
         "note_id": meta.get("note_id", ""),
         "title": title,
         "author": meta.get("author", ""),
@@ -299,6 +308,7 @@ def render_note_markdown(
         "collected": meta.get("collected_count", "0"),
         "comments": meta.get("comment_count", "0"),
         "source_url": meta.get("url", ""),
+        "index_only": index_only,
         "exported_at": exported_at or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     fm_yaml = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
@@ -315,6 +325,13 @@ def render_note_markdown(
         info_parts.append(f"[原帖链接]({meta['url']})")
     lines.append("> " + " | ".join(info_parts))
     lines.append("")
+
+    if index_only:
+        nid = meta.get("note_id", "")
+        lines.append(
+            f"> *当前为 `--index-only` 零详情请求归档（仅含元数据与封面）。如需补抓完整正文、全部原图与视频，运行 `xhs-vault export --note {nid}` 或对所在专辑跑完整导出即可自动升级。*"
+        )
+        lines.append("")
 
     if meta.get("desc"):
         lines.append(meta["desc"])
@@ -365,20 +382,26 @@ def render_note_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def today_key() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
 def load_export_index(out_dir: Path) -> dict[str, Any]:
     path = out_dir / EXPORT_INDEX_FILENAME
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("notes"), dict):
+                data.setdefault("daily_feed_requests", {})
                 return data
         except Exception:
             pass
-    return {"schema_version": "1", "updated_at": "", "notes": {}}
+    return {"schema_version": "1", "updated_at": "", "daily_feed_requests": {}, "notes": {}}
 
 
 def save_export_index(out_dir: Path, index: dict[str, Any]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    index.setdefault("daily_feed_requests", {})
     index["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     path = out_dir / EXPORT_INDEX_FILENAME
     tmp = path.with_suffix(".json.tmp")
@@ -386,11 +409,144 @@ def save_export_index(out_dir: Path, index: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def is_note_exported(out_dir: Path, index: dict[str, Any], note_id: str) -> bool:
+def get_daily_feed_count(index: dict[str, Any], date_key: str | None = None) -> int:
+    key = date_key or today_key()
+    daily = index.get("daily_feed_requests")
+    if not isinstance(daily, dict):
+        return 0
+    return int(daily.get(key) or 0)
+
+
+def increment_daily_feed_count(index: dict[str, Any], delta: int = 1, date_key: str | None = None) -> int:
+    key = date_key or today_key()
+    daily = index.setdefault("daily_feed_requests", {})
+    new_val = int(daily.get(key) or 0) + int(delta)
+    daily[key] = new_val
+    return new_val
+
+
+def is_note_exported(
+    out_dir: Path,
+    index: dict[str, Any],
+    note_id: str,
+    *,
+    allow_index_only: bool = False,
+) -> bool:
     rec = (index.get("notes") or {}).get(note_id)
     if not isinstance(rec, dict) or not rec.get("note_md"):
         return False
+    if rec.get("index_only") and not allow_index_only:
+        return False
     return (out_dir / rec["note_md"]).is_file()
+
+
+def is_note_index_only(out_dir: Path, index: dict[str, Any], note_id: str) -> bool:
+    rec = (index.get("notes") or {}).get(note_id)
+    if not isinstance(rec, dict) or not rec.get("note_md") or not rec.get("index_only"):
+        return False
+    return (out_dir / rec["note_md"]).is_file()
+
+
+def export_note_index_only(
+    client: BoardClient,
+    *,
+    note_id: str,
+    out_dir: Path,
+    album_name: str,
+    all_album_names: list[str] | None = None,
+    fallback_note: dict[str, Any] | None = None,
+    download_cover: bool = True,
+) -> dict[str, Any]:
+    """Zero-/feed-API export: writes note.md, metadata.json, and optional CDN cover image only."""
+    fb = fallback_note or {}
+    publish_ms = fb.get("publish_time_ms") or fb.get("time") or 0
+    publish_date = _ms_to_date(publish_ms)
+    meta = {
+        "note_id": note_id,
+        "title": str(fb.get("title") or "").strip(),
+        "desc": "",
+        "type": str(fb.get("type") or "normal"),
+        "tags": [],
+        "author": str(fb.get("author") or "").strip(),
+        "author_id": str(fb.get("author_id") or "").strip(),
+        "publish_time_ms": publish_ms,
+        "publish_date": publish_date,
+        "publish_time": _ms_to_iso(publish_ms),
+        "last_update_time": "",
+        "ip_location": "",
+        "likes": str(fb.get("likes") or "0"),
+        "collected_count": "0",
+        "comment_count": "0",
+        "share_count": "0",
+        "url": f"https://www.xiaohongshu.com/explore/{note_id}",
+    }
+
+    album_dir_name = sanitize_filename(album_name, max_len=40, fallback=UNCATEGORIZED_DIR)
+    title_slug = sanitize_filename(meta["title"], max_len=45, fallback="untitled")
+    date_prefix = publish_date or "undated"
+    note_dir = out_dir / album_dir_name / f"{date_prefix}_{title_slug}_{note_id}"
+    note_dir.mkdir(parents=True, exist_ok=True)
+
+    image_files: list[str] = []
+    media_errors: list[str] = []
+    total_bytes = 0
+    cover_url = str(fb.get("cover_url") or "").strip()
+    if download_cover and cover_url:
+        try:
+            saved, nbytes = client.download_media(
+                [cover_url], note_dir / "images" / "01_cover", fallback_ext=".webp"
+            )
+            image_files.append(f"images/{saved.name}")
+            total_bytes += nbytes
+        except Exception as exc:
+            media_errors.append(f"cover: {exc}")
+
+    exported_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    album_list = all_album_names or [album_name]
+    md_text = render_note_markdown(
+        meta,
+        album_names=album_list,
+        image_files=image_files,
+        live_files=[],
+        video_file=None,
+        comments=None,
+        exported_at=exported_at,
+        index_only=True,
+    )
+    md_path = note_dir / "note.md"
+    md_path.write_text(md_text, encoding="utf-8")
+
+    meta_payload = {
+        "meta": meta,
+        "albums": album_list,
+        "index_only": True,
+        "exported_at": exported_at,
+        "local_files": {"note_md": "note.md", "images": image_files, "live_photos": [], "video": None},
+        "media_errors": media_errors,
+    }
+    (note_dir / "metadata.json").write_text(
+        json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    return {
+        "note_id": note_id,
+        "title": meta["title"] or "(无标题)",
+        "author": meta["author"],
+        "type": meta["type"],
+        "publish_date": publish_date,
+        "album": album_name,
+        "album_dir": album_dir_name,
+        "dir": note_dir.relative_to(out_dir).as_posix(),
+        "note_md": md_path.relative_to(out_dir).as_posix(),
+        "images_count": len(image_files),
+        "live_photos_count": 0,
+        "has_video": False,
+        "comments_count": 0,
+        "bytes": total_bytes,
+        "media_errors": media_errors,
+        "index_only": True,
+        "exported_at": exported_at,
+    }
 
 
 def export_note(
@@ -408,6 +564,7 @@ def export_note(
     download_live_photo: bool = True,
     with_comments: bool = False,
     comment_pages: int = 2,
+    previous_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch full note detail + download media + write note.md & metadata.json."""
     raw_detail = client.get_note_detail(note_id, xsec_token=xsec_token, xsec_source=xsec_source)
@@ -503,6 +660,15 @@ def export_note(
 
     rel_dir = note_dir.relative_to(out_dir).as_posix()
     rel_md = md_path.relative_to(out_dir).as_posix()
+
+    # If upgrading from an older --index-only stub under a different folder name (e.g. undated_*), clean it up
+    if isinstance(previous_record, dict) and previous_record.get("index_only") and previous_record.get("dir"):
+        old_rel = str(previous_record["dir"])
+        if old_rel != rel_dir:
+            old_dir = (out_dir / old_rel).resolve()
+            if old_dir.is_dir() and out_dir.resolve() in old_dir.parents:
+                shutil.rmtree(old_dir, ignore_errors=True)
+
     return {
         "note_id": note_id,
         "title": meta.get("title") or "(无标题)",
@@ -519,6 +685,7 @@ def export_note(
         "comments_count": len(comments),
         "bytes": total_bytes,
         "media_errors": media_errors,
+        "index_only": False,
         "exported_at": exported_at,
     }
 
@@ -540,10 +707,17 @@ def rebuild_indexes(out_dir: Path, index: dict[str, Any]) -> None:
         if isinstance(rec, dict) and rec.get("album_dir"):
             by_album[rec["album_dir"]].append(rec)
 
+    index_only_total = sum(1 for r in notes_map.values() if isinstance(r, dict) and r.get("index_only"))
+    full_total = len(notes_map) - index_only_total
+    stats_note = (
+        f"完整归档 **{full_total}** 篇 · 仅索引 **{index_only_total}** 篇"
+        if index_only_total
+        else f"共归档 **{len(notes_map)}** 篇笔记"
+    )
     root_lines = [
         "# 小红书离线归档索引",
         "",
-        f"> 更新时间：{index.get('updated_at') or time.strftime('%Y-%m-%dT%H:%M:%S%z')} · 共归档 **{len(notes_map)}** 篇笔记",
+        f"> 更新时间：{index.get('updated_at') or time.strftime('%Y-%m-%dT%H:%M:%S%z')} · {stats_note}",
         "",
         "| 专辑目录 | 笔记数 | 图片 | 实况 | 视频 | 媒体体积 |",
         "|---|---:|---:|---:|---:|---:|",
@@ -580,14 +754,17 @@ def rebuild_indexes(out_dir: Path, index: dict[str, Any]) -> None:
             author = str(r.get("author") or "").replace("|", "｜")
             rel_from_album = Path(r["note_md"]).relative_to(album_dir).as_posix()
             media_bits: list[str] = []
-            if r.get("images_count"):
-                media_bits.append(f"{r['images_count']}图")
-            if r.get("live_photos_count"):
-                media_bits.append(f"{r['live_photos_count']}实况")
-            if r.get("has_video"):
-                media_bits.append("视频")
-            if r.get("comments_count"):
-                media_bits.append(f"{r['comments_count']}评")
+            if r.get("index_only"):
+                media_bits.append("封面索引" if r.get("images_count") else "仅索引")
+            else:
+                if r.get("images_count"):
+                    media_bits.append(f"{r['images_count']}图")
+                if r.get("live_photos_count"):
+                    media_bits.append(f"{r['live_photos_count']}实况")
+                if r.get("has_video"):
+                    media_bits.append("视频")
+                if r.get("comments_count"):
+                    media_bits.append(f"{r['comments_count']}评")
             album_lines.append(
                 f"| {r.get('publish_date') or '-'} | [{title}]({quote(rel_from_album)}) | {author} | {' / '.join(media_bits) or '纯文'} | {_human_bytes(int(r.get('bytes') or 0))} |"
             )
